@@ -91,6 +91,17 @@ class TableTests(unittest.TestCase):
         self.assertEqual((spectrum.metadata["y_mode"], spectrum.metadata["y_percent"]), ("T", True))
         self.assertEqual(spectrum.x[-1], 2600.0)
 
+    def test_comma_table_of_whole_numbers(self):
+        text = "nm,%T\n" + "".join(f"{300 + i},{40 + i}\n" for i in range(30))
+        spectrum = read_spectra(text.encode(), "whole.csv")[0]
+        self.assertEqual(len(spectrum.x), 30)
+        self.assertEqual((spectrum.x[0], spectrum.y[0], spectrum.x[-1], spectrum.y[-1]), (300.0, 40.0, 329.0, 69.0))
+
+    def test_stray_decimal_comma_line_keeps_the_other_delimiter(self):
+        text = "0,5\n" + "".join(f"{300 + i},5;{40 + i},25\n" for i in range(30))
+        spectrum = read_spectra(text.encode(), "semi.csv")[0]
+        self.assertEqual((len(spectrum.x), spectrum.x[0], spectrum.y[0]), (30, 300.5, 40.25))
+
     def test_semicolon_and_decimal_comma_with_several_columns(self):
         spectra = read("generic_semicolon_decimal_comma.csv")
         self.assertEqual([s.name for s in spectra], [f"generic_semicolon_decimal_comma [Probe {c}]" for c in "ABC"])

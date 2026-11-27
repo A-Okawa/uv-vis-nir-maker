@@ -536,8 +536,12 @@ def _detect_delimiter(lines: list[str]) -> str:
         two_plus = sum(1 for c in counts if c >= 2) / len(counts)
         consistency = counts.count(max(set(counts), key=counts.count)) / len(counts)
         score = two_plus * 2 + consistency + numeric_fields / (sum(counts) or 1)
-        if delimiter == "," and any(_DECIMAL_COMMA_RE.match(line.strip()) for line in sample):
-            score -= 2           # "12,5" alone is a decimal comma, not two columns
+        if delimiter == ",":
+            lone = sum(1 for line in sample if _DECIMAL_COMMA_RE.match(line.strip()))
+            # A stray "12,5" among rows split another way is a decimal comma, not two columns.
+            # When most rows look like that, the file is a comma table of whole numbers ("300,40").
+            if 0 < lone < len(sample) / 2:
+                score -= 2
         if score > best_score + 1e-9:
             best, best_score = delimiter, score
     return best
