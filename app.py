@@ -6,10 +6,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from collections import OrderedDict
 import plotly.graph_objects as go
+import hashlib
 import inspect
+import json
 import os
+import platform
 import re
-from datetime import datetime
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from project_io import (
@@ -20,8 +24,10 @@ from project_io import (
 from uvvis_io import read_spectra, UvVisParseError, SUPPORTED_EXTENSIONS, condition_summary
 from uvvis_processing import (
     EV_NM, X_UNIT_LABELS, X_UNIT_TEXT, Y_MODE_LABELS, TAUC_LABELS, x_from_nm, range_in_unit, convert_y,
-    tauc_transform, tauc_fit, smooth, normalize, detect_peaks, optical_indices, WEIGHTED_BANDS,
+    tauc_transform, smooth, detect_peaks, optical_indices, WEIGHTED_BANDS,
+    invalid_for_conversion, normalization_affine, line_fit, range_dependence, baseline_intersection,
 )
+import uvvis_qc as QC
 from figure_style import (
     STYLE_DEFAULTS, STYLE_KEYS, FIGURE_PRESETS_MM, FONT_FAMILIES, METRIC_COMPATIBLE, mm_to_inches, inches_to_mm,
     font_rcparams, apply_mpl_style, export_figure, resolve_font, css_font_stack, validate_style_settings,
@@ -37,8 +43,8 @@ from plot_extras import (
     add_mpl_zoom_inset, add_plotly_zoom_inset, top_labels_height,
 )
 
-APP_VERSION = "1.1"
-LAST_UPDATED = "2026-11-20"
+APP_VERSION = "1.2"
+LAST_UPDATED = "2026-11-27"
 LOCAL_MODE = os.environ.get("UVVIS_MAKER_LOCAL") == "1"
 # Named colours in the graph app's format; copy that app's colors.csv here to share its names.
 COLORS_FILE = Path(__file__).resolve().parent / "colors.csv"
@@ -494,10 +500,21 @@ for _key in list(st.session_state):
         st.session_state[_key] = st.session_state[_key]
 
 
+def provenance() -> dict:
+    """The app and library versions, recorded in projects and analysis reports."""
+    import matplotlib as _mpl
+    import scipy as _scipy
+    import plotly as _plotly
+    return {"name": "UV-Vis-NIR Maker", "version": APP_VERSION, "last_updated": LAST_UPDATED,
+            "python": platform.python_version(), "platform": sys.platform,
+            "libraries": {"numpy": np.__version__, "scipy": _scipy.__version__, "matplotlib": _mpl.__version__,
+                          "pandas": pd.__version__, "plotly": _plotly.__version__, "streamlit": st.__version__}}
+
+
 def build_session_json() -> bytes:
     settings = {key: value for key, value in st.session_state.items()
                 if key in GLOBAL_KEYS or PATTERN_KEY.fullmatch(key)}
-    return encode_project(st.session_state.get("_spectra_bytes", {}), settings)
+    return encode_project(st.session_state.get("_spectra_bytes", {}), settings, provenance())
 
 
 def restore_session(json_bytes: bytes):
@@ -605,7 +622,7 @@ def _uploaded_files_changed(widget_key):
     st.session_state["_spectra_bytes"] = {file.name: file.getvalue() for file in files}
 
 
-SPECTRUM_KEY_TEMPLATES = ["vis_{}", "ord_{}", "_val_lbl_{}", "_ver_lbl_{}", "sp_color_{}", "ls_{}", "extra_offset_{}", "yoff_{}", "scale_{}"]
+SPECTRUM_KEY_TEMPLATES = ["vis_{}", "ord_{}", "_val_lbl_{}", "_ver_lbl_{}", "sp_color_{}", "ls_{}", "extra_offset_{}", "yoff_{}", "scale_{}", "ymode_{}"]
 
 
 def _remap_file_session_state(old_names: list, new_names: list, key_tmpls: list):
@@ -666,13 +683,33 @@ def _input_defaults():
     return unit, modes.get(choice)
 
 
-def data_mode(spectrum):
-    """(mode, percent) of a spectrum's stored values: the header's, or the input default when the header said nothing."""
+VALUE_KIND_MODES = {"T%": ("T", True), "T": ("T", False), "A": ("A", False), "R%": ("R", True), "R": ("R", False), "KM": ("KM", False)}
+
+
+def data_mode(spectrum, with_source=False):
+    """(mode, percent) of a spectrum's stored values: the header's, or the input default when the header said nothing.
+    With ``with_source`` a third value tells where it came from (header, header_letter, guessed, input_default)."""
     meta = spectrum.metadata
     _, default_mode = _input_defaults()
     if meta.get("y_mode_guessed") and default_mode is not None:
-        return default_mode
-    return meta.get("y_mode", "unknown"), bool(meta.get("y_percent", False))
+        result = (*default_mode, "input_default")
+    else:
+        result = (meta.get("y_mode", "unknown"), bool(meta.get("y_percent", False)), meta.get("y_mode_source", "header"))
+    return result if with_source else result[:2]
+
+
+def spectrum_mode(i, spectrum, with_source=False):
+    """data_mode, unless the kind of values was set by hand for spectrum i (its settings panel)."""
+    choice = st.session_state.get(f"ymode_{i}", "auto")
+    if choice in VALUE_KIND_MODES:
+        result = (*VALUE_KIND_MODES[choice], "manual")
+        return result if with_source else result[:2]
+    return data_mode(spectrum, with_source)
+
+
+def _mark_chosen(flag):
+    """The person moved a range slider: the range is theirs, not the initial one."""
+    st.session_state[flag] = True
 
 
 # ===== サイドバー =====
@@ -797,17 +834,47 @@ if y_mode == "tauc":
     _e_lo, _e_hi = range_in_unit(x_min, x_max, "eV")
     _e_lo, _e_hi = max(ENERGY_LIMITS[0], float(np.floor(_e_lo * 20) / 20)), min(ENERGY_LIMITS[1], float(np.ceil(_e_hi * 20) / 20))
     _tr = st.session_state.get("tauc_range")
+    _span = _e_hi - _e_lo
     if not (isinstance(_tr, (list, tuple)) and len(_tr) == 2 and _e_lo <= _tr[0] < _tr[1] <= _e_hi):
-        _span = _e_hi - _e_lo
         st.session_state["tauc_range"] = (round(_e_lo + 0.45 * _span, 2), round(_e_lo + 0.7 * _span, 2))
+        st.session_state["tauc_range_set"] = False          # an initial range, not one chosen for this edge
     tauc_range = st.sidebar.slider(ui("当てはめる範囲 (eV)", "Fit range (eV)"), _e_lo, _e_hi, step=0.01, key="tauc_range",
-                                   help=ui("吸収端の直線部分を選びます。直線を Y = 0 まで延長した交点が E_g です。",
-                                           "Choose the linear part of the absorption edge; the line extrapolated to Y = 0 gives E_g."))
+                                   on_change=_mark_chosen, args=("tauc_range_set",),
+                                   help=ui("吸収端の直線部分を選びます。直線を Y = 0 まで延長した交点が E_g です。"
+                                           "初期値のままでは QC は「未評価」になります（吸収端に合わせて選ばれていないため）。",
+                                           "Choose the linear part of the absorption edge; the line extrapolated to Y = 0 gives E_g. "
+                                           "Left at its initial value, the QC reports it as not evaluated (not chosen for this edge)."))
+    if tauc_fit_on and not st.session_state.get("tauc_range_set"):
+        st.sidebar.caption(ui("当てはめ範囲はまだ初期値です。吸収端の直線部に合わせて動かしてください。",
+                              "The fit range is still the initial one; move it onto the linear part of the edge."))
+    tauc_baseline = st.sidebar.checkbox(ui("ベースライン交点法でも E_g を求める", "Also find E_g by the baseline intersection"),
+                                        value=_widget_default("tauc_baseline", False, checkbox=True), key="tauc_baseline",
+                                        help=ui("吸収端より下（ギャップ以下の吸収）の直線と、吸収端の直線の交点を E_g とします"
+                                                "（Makuła ら, J. Phys. Chem. Lett. 2018）。ギャップ以下の吸収があると横軸切片は小さく出るため、その補正です。"
+                                                "横軸切片の値はそのまま残し、両方を表に出します。",
+                                                "E_g as the crossing of the edge line with a line fitted below the edge (Makuła et al., J. Phys. Chem. Lett. 2018). "
+                                                "Sub-gap absorption pulls the axis intercept down; this corrects for it. The axis intercept stays, and both are listed.")) if tauc_fit_on else False
+    if tauc_baseline:
+        _br = st.session_state.get("tauc_baseline_range")
+        _b_hi_limit = max(_e_lo + 0.02, float(tauc_range[0]))
+        if not (isinstance(_br, (list, tuple)) and len(_br) == 2 and _e_lo <= _br[0] < _br[1] <= _e_hi):
+            st.session_state["tauc_baseline_range"] = (round(_e_lo, 2), round(min(_b_hi_limit, _e_lo + 0.25 * _span), 2))
+            st.session_state["tauc_baseline_set"] = False
+        tauc_baseline_range = st.sidebar.slider(ui("ベースラインの範囲 (eV)", "Baseline range (eV)"), _e_lo, _e_hi, step=0.01, key="tauc_baseline_range",
+                                                on_change=_mark_chosen, args=("tauc_baseline_set",),
+                                                help=ui("吸収端より低エネルギー側の、なだらかな部分を選びます。当てはめ範囲と重ならないようにしてください。",
+                                                        "Choose the flat part below the edge, without overlapping the fit range."))
+        _widget_default("tauc_eg_method", "axis")
+        tauc_eg_method = st.sidebar.radio(ui("図に書く E_g", "E_g written on the figure"), ["axis", "baseline"], horizontal=True, key="tauc_eg_method",
+                                          format_func=lambda m: ui("横軸切片", "Axis intercept") if m == "axis" else ui("ベースライン交点", "Baseline crossing"))
+    else:
+        tauc_baseline_range, tauc_eg_method = None, "axis"
     show_eg = st.sidebar.checkbox(ui("図に E_g の値を書く", "Write E_g on the figure"), value=_widget_default("show_eg", True, checkbox=True), key="show_eg")
     x_unit = "eV"
     st.session_state.setdefault("x_unit", "nm")
 else:
     tauc_transition, tauc_fit_on, tauc_range, show_eg = "direct", False, (2.0, 3.0), False
+    tauc_baseline, tauc_baseline_range, tauc_eg_method = False, None, "axis"
     _widget_default("x_unit", "nm")
     x_unit = st.sidebar.selectbox(ui("横軸の単位", "x-axis unit"), list(X_UNITS), key="x_unit", format_func=lambda u: X_UNIT_TEXT[u],
                                   on_change=_x_unit_changed,
@@ -901,7 +968,7 @@ def _data_y_label():
     """The y title for 'as measured': the kind of the first visible spectrum's values."""
     for i in spectrum_display_order():
         if i < len(active) and st.session_state.get(f"vis_{i}", True) is not False:
-            mode, percent = data_mode(active[i].spectrum)
+            mode, percent = spectrum_mode(i, active[i].spectrum)
             if mode == "T":
                 return "Transmittance (%)" if percent else "Transmittance"
             if mode == "R":
@@ -1017,6 +1084,27 @@ with st.sidebar.expander(ui("光学指標（T_lum・T_sol・T_nir）", "Optical 
                   "反射率のデータでは R の平均（顔料の NIR 日射反射率）になります。正規化やオフセットの前の値から計算します。",
                   "T_lum: 380–780 nm average weighted by the CIE 1931 photopic ȳ(λ). T_sol, T_vis, T_nir, T_uv: averages weighted by AM1.5G (ASTM G173-03) over 300–2500, 380–780, 780–2500 and 300–380 nm. "
                   "Reflectance data give the same averages of R (the NIR solar reflectance of pigments). Computed before normalisation and offsets."))
+    st.caption(ui("ISO 9050 / JIS R 3106 の値ではありません（光源の重みなし、日射は AM1.5G）。",
+                  "Not ISO 9050 / JIS R 3106 values (no illuminant weighting; solar = AM1.5G)."))
+
+# ----- QC thresholds (provisional: no established values; the person can change them)
+with st.sidebar.expander(ui("QC の判定基準（暫定）", "QC criteria (provisional)")):
+    st.caption(ui("確立した基準がない項目の、暫定の閾値です。用途や装置に合わせて変えてください。作業ファイルに保存されます。",
+                  "Provisional thresholds for items without established criteria. Adjust them to your use and instrument; they are saved with the project."))
+    for _key, _label, _step, _help in (
+            ("min_points", ui("スペクトルの最少点数", "Minimum points per spectrum"), 1, ui("これ未満は CAUTION。", "CAUTION below this.")),
+            ("fit_min_points", ui("当てはめの最少点数", "Minimum points in a fit"), 1, ui("これ未満は CAUTION（3 点未満は計算上 FAIL）。", "CAUTION below this (FAIL below 3, by arithmetic).")),
+            ("eg_shift_caution", ui("ΔE_g の注意 (eV)", "ΔE_g caution (eV)"), 0.01, ui("範囲の両端を幅の ±10 % 動かしたときの E_g の変化。報告する桁に合わせてください。", "Change of E_g when the range ends move by ±10 % of the width; match the digits you report.")),
+            ("eg_shift_warning", ui("ΔE_g の警告 (eV)", "ΔE_g warning (eV)"), 0.01, ui("これを超えると WARNING。", "WARNING above this.")),
+            ("curvature_pct", ui("残差の曲がり (%)", "Residual curvature (%)"), 0.5, ui("残差に当てはめた二次成分の振幅 ÷ 直線の上昇幅。", "Amplitude of a quadratic fitted to the residuals ÷ the line's rise.")),
+            ("extrapolation", ui("外挿の距離（範囲幅の倍数）", "Extrapolation (range widths)"), 0.1, ui("（範囲の下端 − E_g）÷ 範囲幅。", "(lower end − E_g) ÷ range width.")),
+            ("abs_max", ui("吸光度の上限", "Absorbance limit"), 0.1, ui("迷光で直線性が崩れ始める目安。お使いの装置の測光範囲に合わせてください。", "Where stray light starts to bend the response; set it to your instrument's photometric range."))):
+        _default = QC.DEFAULT_THRESHOLDS[_key]
+        _low, _high = QC.THRESHOLD_LIMITS[_key]
+        st.number_input(_label, min_value=type(_default)(_low), max_value=type(_default)(_high),
+                        value=_widget_default(f"qc_{_key}", _default, number=True), step=type(_default)(_step), key=f"qc_{_key}", help=_help,
+                        format="%d" if isinstance(_default, int) else "%g")
+qc_thresholds = QC.thresholds_from(st.session_state)
 
 # ----- sample labels
 _LR_OPTIONS = ["左", "右"]
@@ -1233,6 +1321,17 @@ if active:
                         _widget_default(f"ls_{i}", "solid")
                         line_style = st.selectbox(T["line_style"], list(LINE_STYLES), key=f"ls_{i}",
                                                   format_func=lambda v: {"solid": ui("実線", "Solid"), "dashed": ui("破線", "Dashed"), "dotted": ui("点線", "Dotted"), "dashdot": ui("一点鎖線", "Dash-dot")}[v])
+                        _widget_default(f"ymode_{i}", "auto")
+                        _read_mode, _read_percent, _read_source = data_mode(item.spectrum, with_source=True)
+                        _read_text = f"{'%' if _read_percent else ''}{_read_mode}"
+                        st.selectbox(ui("値の種類", "Kind of values"), ["auto", "T%", "T", "A", "R%", "R", "KM"], key=f"ymode_{i}",
+                                     format_func=lambda v, t=_read_text, src=_read_source: (
+                                         ui(f"自動（{t}・{'見出し' if src == 'header' else '推定' if src in ('guessed', 'header_letter') else '入力設定'}）",
+                                            f"Automatic ({t}, {'header' if src == 'header' else 'guessed' if src in ('guessed', 'header_letter') else 'input setting'})")
+                                         if v == "auto" else {"T%": "%T", "T": ui("T（0〜1）", "T (0–1)"), "A": ui("吸光度", "Absorbance"),
+                                                              "R%": "%R", "R": ui("R（0〜1）", "R (0–1)"), "KM": "F(R)"}[v]),
+                                     help=ui("このスペクトルだけ値の種類を指定します。見出しのないファイルで T と R が混ざるときや、推定が違うときに使います。",
+                                             "Sets the kind of values for this spectrum only: for files without headers mixing T and R, or when the guess is wrong."))
                         if stack:
                             eoff_key = f"extra_offset_{i}"
                             if eoff_key not in st.session_state:
@@ -1281,15 +1380,27 @@ if active:
             return mode in ("T", "A")
         return mode in ("R", "KM")
 
+    CONVERSION_TEXT = {
+        ("T", "A"): ("T ≤ 0 の点は吸光度がありません", "points with T ≤ 0 have no absorbance"),
+        ("R", "KM"): ("R ≤ 0 または R > 100 % の点は F(R) がありません", "points with R ≤ 0 or R > 100 % have no F(R)"),
+        ("KM", "R"): ("F(R) < 0 の点は反射率がありません", "points with F(R) < 0 have no reflectance"),
+    }
+
     def prepare_curves():
-        """[(index, x_display, y_plot, baseline, span, fit)] in display order, plus the labels of spectra that cannot be converted."""
+        """Curves in display order: displayed x, plotted y (NaN where a value does not exist: drawn as gaps) and what
+        was done to get there, plus the spectra that cannot be shown as the chosen quantity.
+
+        Order of processing: smoothing (stored values) → wavelength range → conversion → normalisation → offset/scale.
+        A Tauc fit uses the converted values before normalisation (E_g does not depend on the normalisation);
+        the fitted line is drawn through the same normalisation and offset as its curve.
+        """
         curves, skipped = [], []
         cumulative = 0.0
         for i in sort_idx:
             if not visibles[i]:
                 continue
             spectrum = active[i].spectrum
-            mode, percent = data_mode(spectrum)
+            mode, percent, source = spectrum_mode(i, spectrum, with_source=True)
             if not convertible(mode, y_mode):
                 skipped.append((plain(labels[i]), mode))
                 continue
@@ -1300,40 +1411,198 @@ if active:
             x_nm, y = x_nm[mask], y[mask]
             if len(x_nm) < 2:
                 continue
+            conversion, invalid, clipped = None, np.zeros(len(x_nm), dtype=bool), np.zeros(len(x_nm), dtype=bool)
             if y_mode == "as_measured":
                 x_disp, y_conv = x_from_nm(x_nm, x_unit), y
             elif y_mode == "tauc":
-                x_disp, y_conv = tauc_transform(x_nm, y, mode, percent, tauc_transition)
+                target = "A" if mode in ("T", "A") else "KM"
+                if mode != target:
+                    conversion = (mode, target)
+                    invalid = invalid_for_conversion(y, mode, percent, target)
+                x_disp, y_conv, clipped = tauc_transform(x_nm, y, mode, percent, tauc_transition, details=True)
+                order_e = np.argsort(EV_NM / x_nm, kind="stable")
+                invalid = invalid[order_e]
+                y = y[order_e]
                 x_nm = EV_NM / x_disp
             else:
+                if mode != y_mode:
+                    conversion = (mode, y_mode)
+                    invalid = invalid_for_conversion(y, mode, percent, y_mode)
                 x_disp, y_conv = x_from_nm(x_nm, x_unit), convert_y(y, mode, percent, y_mode, y_percent)
             order = np.argsort(x_disp, kind="stable")
-            x_disp, y_conv, x_nm = x_disp[order], y_conv[order], x_nm[order]
-            finite = np.isfinite(y_conv)
-            x_disp, y_conv, x_nm = x_disp[finite], y_conv[finite], x_nm[finite]
-            if len(x_disp) < 2:
+            x_disp, y_conv, x_nm, y_src = x_disp[order], y_conv[order], x_nm[order], y[order]
+            invalid, clipped = invalid[order], clipped[order]
+            invalid = invalid | ~np.isfinite(y_conv)
+            y_conv = np.where(invalid, np.nan, y_conv)
+            if not np.isfinite(y_conv).any():
+                skipped.append((plain(labels[i]), ui("換算できる点がありません", "no convertible point")))
                 continue
-            y_norm = normalize(x_nm, y_conv, normalize_mode, norm_window, norm_at)
-            fit = None
+            affine = normalization_affine(x_nm, y_conv, normalize_mode, norm_window, norm_at)
+            y_norm = affine["scale"] * y_conv + affine["shift"]
+            fit = dependence = baseline = None
+            max_absorbance = None
             if y_mode == "tauc" and tauc_fit_on:
-                fit = tauc_fit(x_disp, y_norm, float(tauc_range[0]), float(tauc_range[1]))
-            y_low, y_high = float(np.min(y_norm)), float(np.max(y_norm))
+                fit = line_fit(x_disp, y_conv, float(tauc_range[0]), float(tauc_range[1]))
+                if fit["ok"]:
+                    dependence = range_dependence(x_disp, y_conv, float(tauc_range[0]), float(tauc_range[1]))
+                    if tauc_baseline and tauc_baseline_range is not None:
+                        baseline = baseline_intersection(x_disp, y_conv, fit, float(tauc_baseline_range[0]), float(tauc_baseline_range[1]))
+                elif tauc_baseline and tauc_baseline_range is not None:
+                    baseline = baseline_intersection(x_disp, y_conv, fit, float(tauc_baseline_range[0]), float(tauc_baseline_range[1]))
+                in_fit = (x_disp >= float(tauc_range[0])) & (x_disp <= float(tauc_range[1]))
+                if mode in ("T", "A") and in_fit.any():
+                    absorbance = convert_y(y_src[in_fit], mode, percent, "A")
+                    max_absorbance = float(np.nanmax(absorbance)) if np.isfinite(absorbance).any() else None
+            y_low, y_high = float(np.nanmin(y_norm)), float(np.nanmax(y_norm))
             span = max(y_high - y_low, 1e-12)
             if stack:
-                baseline = cumulative + float(st.session_state.get(f"extra_offset_{i}", 0.0)) * span - y_low
-                y_plot = y_norm + baseline
+                baseline_y = cumulative + float(st.session_state.get(f"extra_offset_{i}", 0.0)) * span - y_low
+                pscale = 1.0
                 cumulative += global_offset * span
             else:
-                baseline = abs_offsets[i]
-                y_plot = y_norm * scales[i] + baseline
+                baseline_y = abs_offsets[i]
+                pscale = scales[i]
                 span *= scales[i]
                 y_low *= scales[i]
-            curves.append({"index": i, "x": x_disp, "x_nm": x_nm, "y": y_plot, "baseline": baseline, "span": span, "y_low": y_low,
-                           "fit": fit, "scale": 1.0 if stack else scales[i]})
+            curves.append({"index": i, "x": x_disp, "x_nm": x_nm, "y": y_norm * pscale + baseline_y, "y_conv": y_conv,
+                           "baseline": baseline_y, "span": span, "y_low": y_low, "scale": pscale, "affine": affine,
+                           "mode": mode, "percent": percent, "source": source, "conversion": conversion, "invalid": invalid,
+                           "clipped": clipped, "fit": fit if fit and fit["ok"] else None, "fit_attempt": fit,
+                           "dependence": dependence, "bl": baseline, "max_absorbance": max_absorbance,
+                           "n_range": int(mask.sum())})
         return curves, skipped
+
+    def to_plot(curve, raw):
+        """A converted (unnormalised) value in the curve's plot coordinates."""
+        affine = curve["affine"]
+        return curve["scale"] * (affine["scale"] * raw + affine["shift"]) + curve["baseline"]
 
     curves, skipped = prepare_curves()
     unit_text = X_UNIT_TEXT[x_unit]
+
+    # ===== 品質管理（QC） =====
+    def processing_log(curve, spectrum):
+        """What was done to one spectrum, in order: (Japanese, English) lines."""
+        meta = spectrum.metadata
+        log = [(f"読み込み: {meta.get('format', '')}、{meta.get('n_rows_read', len(spectrum.x))} 行 → {len(spectrum.x)} 点",
+                f"read: {meta.get('format', '')}, {meta.get('n_rows_read', len(spectrum.x))} rows → {len(spectrum.x)} points")]
+        if meta.get("x_unit", "nm") != "nm":
+            log.append((f"横軸を {meta['x_unit']} から nm に換算", f"wavelengths converted from {meta['x_unit']} to nm"))
+        mode, percent, source = curve["mode"], curve["percent"], curve["source"]
+        source_text = {"header": ("見出し", "header"), "header_letter": ("1 文字の見出し（推定）", "single-letter header (guess)"),
+                       "guessed": ("値から推定", "guessed from the values"), "input_default": ("入力設定", "input setting"),
+                       "manual": ("手動", "set by hand")}.get(source, (source, source))
+        log.append((f"値の種類: {'%' if percent else ''}{mode}（{source_text[0]}）", f"kind of values: {'%' if percent else ''}{mode} ({source_text[1]})"))
+        if smooth_on:
+            log.append((f"Savitzky–Golay 平滑化（窓 {int(smooth_window)} 点、{int(smooth_order)} 次）を測定値に適用",
+                        f"Savitzky–Golay smoothing (window {int(smooth_window)}, order {int(smooth_order)}) on the stored values"))
+        log.append((f"波長範囲 {x_min:g}–{x_max:g} nm: {curve['n_range']} 点", f"wavelength range {x_min:g}–{x_max:g} nm: {curve['n_range']} points"))
+        if y_mode == "tauc":
+            log.append((f"Tauc 変換: (αhν)^(1/n)、{QC.TRANSITION_N.get(tauc_transition, '')}、α ∝ {'A' if mode in ('T', 'A') else 'F(R)'}",
+                        f"Tauc transform: (αhν)^(1/n), {QC.TRANSITION_N.get(tauc_transition, '')}, α ∝ {'A' if mode in ('T', 'A') else 'F(R)'}"))
+            if curve["clipped"].any():
+                log.append((f"負の吸収 {int(curve['clipped'].sum())} 点を 0 として変換", f"{int(curve['clipped'].sum())} negative absorption values set to 0"))
+        elif curve["conversion"]:
+            log.append((f"換算: {curve['conversion'][0]} → {curve['conversion'][1]}", f"converted: {curve['conversion'][0]} → {curve['conversion'][1]}"))
+        if curve["invalid"].any():
+            log.append((f"換算できない {int(curve['invalid'].sum())} 点を欠損（線の切れ目）として表示", f"{int(curve['invalid'].sum())} points without a value shown as gaps"))
+        affine = curve["affine"]
+        if affine["requested"] != "none":
+            factor = f"×{affine['scale']:.4g}" + (f" + {affine['shift']:.4g}" if affine["shift"] else "")
+            log.append((f"正規化: {affine['applied']}（{factor}）" + (f"。指定 {affine['requested']} はできず: {affine['note']}" if affine["note"] else ""),
+                        f"normalised: {affine['applied']} ({factor})" + (f"; {affine['requested']} not possible: {affine['note']}" if affine["note"] else "")))
+        if stack:
+            log.append((f"積み重ね: オフセット {curve['baseline']:.4g}", f"stacked: offset {curve['baseline']:.4g}"))
+        elif curve["baseline"] or curve["scale"] != 1:
+            log.append((f"Y位置 {curve['baseline']:g}、倍率 {curve['scale']:g}", f"Y position {curve['baseline']:g}, scale {curve['scale']:g}"))
+        attempt = curve["fit_attempt"]
+        if attempt is not None:
+            log.append((f"直線当てはめ（最小二乗、重みなし）: {tauc_range[0]:.2f}–{tauc_range[1]:.2f} eV、{attempt['n']} 点、正規化前の値",
+                        f"line fit (unweighted least squares): {tauc_range[0]:.2f}–{tauc_range[1]:.2f} eV, {attempt['n']} points, values before normalisation"))
+        if curve["bl"] is not None and curve["bl"].get("baseline"):
+            b = curve["bl"]["baseline"]
+            log.append((f"ベースライン当てはめ: {b['e_low']:.2f}–{b['e_high']:.2f} eV、{b['n']} 点", f"baseline fit: {b['e_low']:.2f}–{b['e_high']:.2f} eV, {b['n']} points"))
+        return log
+
+    def build_qc():
+        """QC groups for the visible spectra (also the ones that could not be drawn)."""
+        groups = []
+        by_index = {c["index"]: c for c in curves}
+        for i in sort_idx:
+            if not visibles[i]:
+                continue
+            spectrum = active[i].spectrum
+            mode, percent, source = spectrum_mode(i, spectrum, with_source=True)
+            group = QC.Group(plain(labels[i]), index=i)
+            group.checks += QC.input_checks(spectrum.metadata, spectrum.x, spectrum.y, mode, percent, source, qc_thresholds, smooth_on)
+            curve = by_index.get(i)
+            if curve is None:
+                group.checks.append(QC.Check("drawn", ("描画", "Drawn"), QC.FAIL, "", ("縦軸の量に換算できる", "convertible to the chosen quantity"),
+                                             ("この縦軸の量には換算できないため描いていません（値は作っていません）",
+                                              "cannot be shown as the chosen quantity; not drawn (no values made up)")))
+                groups.append(group)
+                continue
+            if curve["conversion"] or y_mode == "tauc":
+                text = CONVERSION_TEXT.get(curve["conversion"] or ("", ""), ("値のない点", "points without a value"))
+                group.checks.append(QC.conversion_check(curve["x_nm"], curve["invalid"], text))
+            norm = QC.normalization_check(curve["affine"])
+            if norm:
+                group.checks.append(norm)
+            if y_mode == "tauc" and tauc_fit_on and curve["fit_attempt"] is not None:
+                attempt = curve["fit_attempt"]
+                in_fit = (curve["x"] >= float(tauc_range[0])) & (curve["x"] <= float(tauc_range[1]))
+                group.checks += QC.tauc_checks(attempt, curve["dependence"], qc_thresholds,
+                                               range_chosen=bool(st.session_state.get("tauc_range_set")), mode=curve["mode"],
+                                               max_absorbance=curve["max_absorbance"], clipped_in_range=int((curve["clipped"] & in_fit).sum()),
+                                               missing_in_range=int((curve["invalid"] & in_fit).sum()), transition=tauc_transition,
+                                               baseline=curve["bl"], baseline_chosen=bool(st.session_state.get("tauc_baseline_set")))
+            if show_indices and curve["mode"] in ("T", "A", "R", "KM"):
+                group.checks += QC.index_checks(optical_indices(spectrum.x, spectrum.y, curve["mode"], curve["percent"]))
+            group.log = processing_log(curve, spectrum)
+            groups.append(group)
+        return groups
+
+    qc_groups = build_qc()
+    qc_overall = QC.worst([g.overall for g in qc_groups]) if qc_groups else QC.NOT_EVALUATED
+    curve_status = {g.index: g.overall for g in qc_groups}       # by spectrum index: two spectra may share a label
+
+    def _json_safe(value):
+        if isinstance(value, float):
+            return value if np.isfinite(value) else None
+        if isinstance(value, (np.floating, np.integer)):
+            return _json_safe(value.item())
+        if isinstance(value, dict):
+            return {k: _json_safe(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_json_safe(v) for v in value]
+        return value
+
+    def plotted_csv() -> bytes:
+        """The drawn numbers, long format; the first line names the overall QC verdict (diagnostic output stays distinguishable)."""
+        rows = []
+        for c in curves:
+            for xd, xn, yc, yp in zip(c["x"], c["x_nm"], c["y_conv"], c["y"]):
+                rows.append({"spectrum": plain(labels[c["index"]]), f"x ({unit_text})": xd, "wavelength (nm)": xn,
+                             "converted value": "" if not np.isfinite(yc) else yc, "plotted value": "" if not np.isfinite(yp) else yp})
+        header = f"# UV-Vis-NIR Maker {APP_VERSION}; QC overall: {qc_overall}; y: {plain(y_title)}; normalisation: {normalize_mode}\n"
+        return (header + pd.DataFrame(rows).to_csv(index=False)).encode("utf-8-sig")
+
+    def analysis_document() -> dict:
+        """Conditions, inputs (with checksums), per-spectrum processing, fits and QC, for traceability."""
+        fits = []
+        for c in curves:
+            if c["fit_attempt"] is None:
+                continue
+            fits.append({"spectrum": plain(labels[c["index"]]), "range_eV": list(tauc_range), "transition": tauc_transition,
+                         "method": "unweighted least squares on values before normalisation",
+                         "fit": c["fit_attempt"], "range_dependence": c["dependence"], "baseline": c["bl"]})
+        settings = clean_settings({k: v for k, v in st.session_state.items() if k in GLOBAL_KEYS or PATTERN_KEY.fullmatch(k)})
+        return _json_safe({"app": provenance(), "created_at": datetime.now(timezone.utc).isoformat(),
+                           "inputs": [{"file": name, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+                                      for name, raw in st.session_state.get("_spectra_bytes", {}).items()],
+                           "settings": settings, "qc_thresholds": qc_thresholds, "qc_overall": qc_overall,
+                           "spectra": QC.as_document(qc_groups), "fits": fits,
+                           "random_seed": "not used (no random numbers in the analysis)"})
 
     def legend_order(curves):
         """Stacked spectra from top to bottom; overlaid spectra (equal baselines) keep the display order."""
@@ -1347,25 +1616,49 @@ if active:
         return x_pos, y_pos
 
     def fit_line(curve):
-        """(x0, x1, y0, y1) of the extrapolated Tauc line, in plot coordinates, from E_g on the baseline to a little past the fit range."""
+        """(x0, x1, y0, y1) of the extrapolated Tauc line in plot coordinates, from its zero crossing (or the baseline
+        crossing, if lower) to a little past the fit range. The line is fitted to unnormalised values and drawn
+        through the curve's normalisation and offset."""
         fit = curve["fit"]
         if not fit:
             return None
-        scale = curve["scale"]
         x0 = fit["eg"]
+        bl = curve["bl"]
+        if bl and bl.get("ok"):
+            x0 = min(x0, bl["eg"])
         x1 = min(x_hi, fit["e_high"] + 0.15 * (fit["e_high"] - fit["e_low"]))
         if x1 <= x0:
             return None
-        y0 = curve["baseline"]
-        y1 = curve["baseline"] + scale * (fit["slope"] * x1 + fit["intercept"])
-        return x0, x1, y0, y1
+        return x0, x1, to_plot(curve, fit["slope"] * x0 + fit["intercept"]), to_plot(curve, fit["slope"] * x1 + fit["intercept"])
 
-    def eg_label_anchor(segment):
-        """Where the E_g text goes: right of the line's upper end (under the rising curve), or left of the intercept near the right edge."""
+    def baseline_segment(curve):
+        """(x0, x1, y0, y1) of the baseline line from its range to the crossing, or None."""
+        bl = curve["bl"]
+        if not (bl and bl.get("ok")):
+            return None
+        b = bl["baseline"]
+        x0, x1 = b["e_low"], bl["eg"]
+        return x0, x1, to_plot(curve, b["slope"] * x0 + b["intercept"]), to_plot(curve, b["slope"] * x1 + b["intercept"])
+
+    def eg_shown(curve):
+        """(E_g value, (x, y) of the point it refers to, method) for the figure label."""
+        fit, bl = curve["fit"], curve["bl"]
+        if tauc_eg_method == "baseline" and bl and bl.get("ok"):
+            return bl["eg"], (bl["eg"], to_plot(curve, fit["slope"] * bl["eg"] + fit["intercept"])), "baseline"
+        return fit["eg"], (fit["eg"], to_plot(curve, 0.0)), "axis"
+
+    def eg_suffix(curve):
+        """Results that did not pass QC are marked in the figure, so they are not taken for checked ones."""
+        status = curve_status.get(curve["index"], QC.NOT_EVALUATED)
+        return "" if status in (QC.PASS, QC.CAUTION) else f" (QC: {status})"
+
+    def eg_label_anchor(segment, point=None):
+        """Where the E_g text goes: right of the line's upper end (under the rising curve), or left of the E_g point near the right edge."""
         x0, x1, y0, y1 = segment
         if x1 < x_lo + 0.8 * (x_hi - x_lo):
             return x1, y1, "left", "center", (4, 0)
-        return x0, y0, "right", "bottom", (-3, 3)
+        px, py = point if point else (x0, y0)
+        return px, py, "right", "bottom", (-3, 3)
 
     def mpl_legend_options():
         if legend_loc == "outside right":
@@ -1435,7 +1728,8 @@ if active:
             line, = ax.plot(curve["x"], curve["y"], color=colors_sel[i], linewidth=plot_style["line_width"],
                             linestyle=MPL_LINESTYLE[line_styles[i]], label=rich(labels[i]))
             legend_lines.append(line)
-            prepared.append(PreparedCurve(rich(labels[i]), curve["x"], curve["y"], colors_sel[i], plot_style["line_width"]))
+            finite = np.isfinite(curve["y"])          # the inset draws the finite points only
+            prepared.append(PreparedCurve(rich(labels[i]), curve["x"][finite], curve["y"][finite], colors_sel[i], plot_style["line_width"]))
             if show_peaks:
                 pks = detect_peaks(curve["x_nm"], curve["y"], peak_prom, float(peak_distance), peak_kind)
                 if len(pks):
@@ -1449,9 +1743,14 @@ if active:
             if segment:
                 x0, x1, y0, y1 = segment
                 ax.plot([x0, x1], [y0, y1], color=colors_sel[i], linewidth=plot_style["reference_line_width"], linestyle="--", zorder=4)
+                b_segment = baseline_segment(curve)
+                if b_segment:
+                    bx0, bx1, by0, by1 = b_segment
+                    ax.plot([bx0, bx1], [by0, by1], color=colors_sel[i], linewidth=plot_style["reference_line_width"], linestyle=":", zorder=4)
                 if show_eg:
-                    ax_x, ax_y, ha, va, shift = eg_label_anchor(segment)
-                    ax.annotate(f"$E_\\mathrm{{g}}$ = {curve['fit']['eg']:.2f} eV", xy=(ax_x, ax_y), xytext=shift, textcoords="offset points",
+                    eg_value, point, _method = eg_shown(curve)
+                    ax_x, ax_y, ha, va, shift = eg_label_anchor(segment, point)
+                    ax.annotate(f"$E_\\mathrm{{g}}$ = {eg_value:.2f} eV{eg_suffix(curve)}", xy=(ax_x, ax_y), xytext=shift, textcoords="offset points",
                                 ha=ha, va=va, fontsize=annotation_font_size, color=colors_sel[i],
                                 bbox=dict(fc="white", ec="none", alpha=0.7, pad=1))
         if show_side_labels:
@@ -1467,7 +1766,7 @@ if active:
             ax.set_ylim(yrange)
         elif curves:
             ys = np.concatenate([c["y"] for c in curves])
-            low, high = float(np.min(ys)), float(np.max(ys))
+            low, high = float(np.nanmin(ys)), float(np.nanmax(ys))
             span = high - low if high > low else max(abs(high), 1.0)
             # Room for the peak labels above the maxima (or below the minima).
             pad_top = 0.12 if show_peaks and peak_kind == "max" else 0.04
@@ -1506,7 +1805,8 @@ if active:
                                       mode="lines", showlegend=show_legend,
                                       hovertemplate=plain(labels[i]) + "<br>x=%{x:.4g} " + unit_text + "<br>y=%{y:.4g}<extra></extra>"))
             legend_traces.append(len(pfig.data) - 1)
-            prepared.append(PreparedCurve(mpl_to_plotly(labels[i]), curve["x"], curve["y"], colors_sel[i], plot_style["line_width"]))
+            finite = np.isfinite(curve["y"])
+            prepared.append(PreparedCurve(mpl_to_plotly(labels[i]), curve["x"][finite], curve["y"][finite], colors_sel[i], plot_style["line_width"]))
             if show_peaks:
                 pks = detect_peaks(curve["x_nm"], curve["y"], peak_prom, float(peak_distance), peak_kind)
                 if len(pks):
@@ -1520,9 +1820,15 @@ if active:
                 x0, x1, y0, y1 = segment
                 pfig.add_trace(go.Scatter(x=[x0, x1], y=[y0, y1], mode="lines", line=dict(color=colors_sel[i], width=plot_style["reference_line_width"] * 4 / 3, dash="dash"),
                                           showlegend=False, hovertemplate=f"E<sub>g</sub> = {curve['fit']['eg']:.3f} eV<extra></extra>"))
+                b_segment = baseline_segment(curve)
+                if b_segment:
+                    bx0, bx1, by0, by1 = b_segment
+                    pfig.add_trace(go.Scatter(x=[bx0, bx1], y=[by0, by1], mode="lines", line=dict(color=colors_sel[i], width=plot_style["reference_line_width"] * 4 / 3, dash="dot"),
+                                              showlegend=False, hovertemplate=f"E<sub>g</sub> (baseline) = {curve['bl']['eg']:.3f} eV<extra></extra>"))
                 if show_eg:
-                    ax_x, ax_y, ha, va, shift = eg_label_anchor(segment)
-                    pfig.add_annotation(x=ax_x, y=ax_y, text=f"<i>E</i><sub>g</sub> = {curve['fit']['eg']:.2f} eV", showarrow=False,
+                    eg_value, point, _method = eg_shown(curve)
+                    ax_x, ax_y, ha, va, shift = eg_label_anchor(segment, point)
+                    pfig.add_annotation(x=ax_x, y=ax_y, text=f"<i>E</i><sub>g</sub> = {eg_value:.2f} eV{eg_suffix(curve)}", showarrow=False,
                                         xanchor=ha, yanchor={"center": "middle", "bottom": "bottom"}[va], xshift=shift[0], yshift=shift[1],
                                         bgcolor="rgba(255,255,255,0.7)", font=dict(size=annotation_font_size, color=colors_sel[i], family=family))
             if show_side_labels:
@@ -1584,7 +1890,7 @@ if active:
             if not visibles[i]:
                 continue
             spectrum = active[i].spectrum
-            mode, percent = data_mode(spectrum)
+            mode, percent = spectrum_mode(i, spectrum)
             if mode not in ("T", "A", "R", "KM"):
                 continue
             result = optical_indices(spectrum.x, spectrum.y, mode, percent)
@@ -1595,7 +1901,25 @@ if active:
                 text = "—" if not np.isfinite(value) else f"{100 * value:.{int(indices_decimals)}f}" + ("" if coverage >= 0.98 else " *")
                 row[f"{quantity}_{name} (%)"] = text
             rows.append(row)
+            details.append((plain(labels[i]), result))
         return rows
+
+    def indices_detail_rows():
+        """Per band: the wavelengths actually covered and points outside 0–100 % (for the CSV and the notes)."""
+        out = []
+        for name, result in details:
+            q = result["quantity"]
+            row = {"spectrum": name, "quantity": q}
+            for band in WEIGHTED_BANDS:
+                value, covered = result["values"][band], result["covered"][band]
+                row[f"{q}_{band} (%)"] = "" if not np.isfinite(value) else f"{100 * value:.6g}"
+                row[f"{q}_{band} covered (nm)"] = "" if not covered else f"{covered[0]:g}-{covered[1]:g}"
+                row[f"{q}_{band} coverage"] = f"{result['coverage'][band]:.3f}"
+                row[f"{q}_{band} points outside 0-100 %"] = result["out_of_range"][band]
+            out.append(row)
+        return out
+
+    details = []
 
     def markdown_table(rows):
         """A small table as Markdown (st.dataframe needs pyarrow, which not every PC has)."""
@@ -1642,27 +1966,104 @@ if active:
             st.caption(T["export_preview_caption"].format(width=inches_to_mm(fig_width), height=inches_to_mm(fig_height), dpi=dpi_export))
             st.caption(ui("軸や文字が端で切れる場合は、余白または文字サイズを調整してください。", "If text or axes are clipped, adjust the margins or font sizes."))
 
+        # The ticks are not the physical quantity once curves are normalised, offset or scaled.
+        _moved = normalize_mode != "none" or (stack and (global_offset > 0 or any(st.session_state.get(f"extra_offset_{c['index']}", 0.0) for c in curves))) \
+            or (not stack and any(c["baseline"] or c["scale"] != 1 for c in curves))
+        if _moved and show_yticks and curves:
+            st.caption(ui("縦軸の目盛りは、正規化・オフセット・倍率を掛けたあとの値です。そのまま物理量としては読めません（軸ラベルは変えていません）。",
+                          "The y ticks show values after normalisation, offsets and scaling; they are not the physical quantity as such (the axis title is unchanged)."))
+
         if y_mode == "tauc" and tauc_fit_on:
-            _fit_rows = [{ui("スペクトル", "Spectrum"): plain(labels[c["index"]]),
-                          "E_g (eV)": f"{c['fit']['eg']:.3f}" if c["fit"] else "—",
-                          "R²": f"{c['fit']['r2']:.4f}" if c["fit"] else "—",
-                          ui("点数", "Points"): c["fit"]["n"] if c["fit"] else 0} for c in curves]
+            _fit_rows = []
+            for c in curves:
+                attempt, dep, bl = c["fit_attempt"], c["dependence"], c["bl"]
+                ok = bool(attempt and attempt.get("ok"))
+                row = {ui("スペクトル", "Spectrum"): plain(labels[c["index"]]),
+                       "E_g (eV)": f"{attempt['eg']:.3f}" if ok else "—",
+                       ui("標準誤差 (eV)", "SE (eV)"): f"±{attempt['se_eg']:.3f}" if ok else "—",
+                       "ΔE_g (eV)": f"{dep['delta']:.3f}" if ok and dep and np.isfinite(dep["delta"]) else "—",
+                       "R²": f"{attempt['r2']:.4f}" if ok else "—",
+                       ui("点数", "Points"): attempt["n"] if attempt else 0}
+                if tauc_baseline:
+                    row[ui("E_g ベースライン交点 (eV)", "E_g baseline crossing (eV)")] = f"{bl['eg']:.3f}" if bl and bl.get("ok") else "—"
+                _status = curve_status.get(c["index"], QC.NOT_EVALUATED)
+                row["QC"] = f"{QC.ICONS[_status]} {_status}"
+                _fit_rows.append(row)
             if _fit_rows:
-                st.caption(ui(f"Tauc 直線の当てはめ（{tauc_range[0]:.2f}〜{tauc_range[1]:.2f} eV）。「—」は範囲内の点が 3 点未満か傾きが正でないときです。",
-                              f"Tauc line fit ({tauc_range[0]:.2f}–{tauc_range[1]:.2f} eV). '—': fewer than three points in the range or a non-positive slope."))
+                st.caption(ui(f"Tauc 直線の当てはめ（{tauc_range[0]:.2f}〜{tauc_range[1]:.2f} eV、正規化前の値に最小二乗）。標準誤差は参考値（下限の目安）、"
+                              "ΔE_g は範囲の両端を幅の ±10 % 動かしたときの E_g の変化です。R² が高くても E_g が正しいとは限りません。"
+                              "「—」は当てはめができなかったもので、値は出していません。",
+                              f"Tauc line fit ({tauc_range[0]:.2f}–{tauc_range[1]:.2f} eV, least squares on values before normalisation). The SE is a reference "
+                              "value (a lower bound); ΔE_g is the change of E_g when each end of the range moves by ±10 % of its width. A high R² does not make E_g right. "
+                              "'—': no fit, and no value is given."))
                 st.markdown(markdown_table(_fit_rows))
         if show_indices:
             _rows = indices_table()
             if _rows:
-                _frame = pd.DataFrame(_rows)
+                _frame = pd.DataFrame(indices_detail_rows())
                 st.markdown(markdown_table(_rows))
-                st.caption(ui("T_lum = ∫ȳ(λ)T(λ)dλ / ∫ȳ(λ)dλ（380〜780 nm）、T_sol = ∫φ(λ)T(λ)dλ / ∫φ(λ)dλ（AM1.5G、300〜2500 nm）。* はデータがその帯域の一部しか覆っていない値（覆う部分だけの平均）です。",
-                              "T_lum = ∫ȳ(λ)T(λ)dλ / ∫ȳ(λ)dλ (380–780 nm), T_sol = ∫φ(λ)T(λ)dλ / ∫φ(λ)dλ (AM1.5G, 300–2500 nm). * marks a band the data covers only in part (average over the covered part)."))
+                st.caption(ui("T_lum = ∫ȳ(λ)T(λ)dλ / ∫ȳ(λ)dλ（380〜780 nm）、T_sol = ∫φ(λ)T(λ)dλ / ∫φ(λ)dλ（AM1.5G、300〜2500 nm）。* はデータがその帯域の一部しか覆っていない値（覆う部分だけの平均）です。"
+                              "ISO 9050 / JIS R 3106 の値ではありません。",
+                              "T_lum = ∫ȳ(λ)T(λ)dλ / ∫ȳ(λ)dλ (380–780 nm), T_sol = ∫φ(λ)T(λ)dλ / ∫φ(λ)dλ (AM1.5G, 300–2500 nm). * marks a band the data covers only in part (average over the covered part). "
+                              "Not ISO 9050 / JIS R 3106 values."))
+                _notes = []
+                for _name, _result in details:
+                    for _band in WEIGHTED_BANDS:
+                        _cov, _out = _result["covered"][_band], _result["out_of_range"][_band]
+                        if _cov and (_result["coverage"][_band] < 0.98 or _out):
+                            _q = _result["quantity"]
+                            _notes.append(ui(f"{_name}: {_q}_{_band} は {_cov[0]:g}–{_cov[1]:g} nm の平均" + (f"、0〜100 % 外の点 {_out} 点を含む" if _out else ""),
+                                             f"{_name}: {_q}_{_band} averages {_cov[0]:g}–{_cov[1]:g} nm" + (f", including {_out} points outside 0–100 %" if _out else "")))
+                if _notes:
+                    st.caption(" / ".join(_notes))
                 st.download_button(ui("📥 指標を CSV で保存", "📥 Save the indices as CSV"), _frame.to_csv(index=False).encode("utf-8-sig"),
                                    file_name="optical_indices.csv", mime="text/csv", **FULL_WIDTH["download_button"])
             else:
                 st.info(ui("指標を計算できるのは、透過率・吸光度・反射率・F(R) と分かっているスペクトルです。", "Indices need spectra known to be transmittance, absorbance, reflectance or F(R)."))
 
+        # QC report: folded, with the overall verdict in its title
+        with st.expander(f"{QC.ICONS[qc_overall]} QC Report — {qc_overall}", expanded=False):
+            st.caption(ui("PASS：基準を満たす／CAUTION：軽微な注意／WARNING：使う前に確認・再解析／FAIL：解析できない・基準を満たさない／NOT EVALUATED：評価できない・未評価。"
+                          "総合は最も悪い項目で決まり、良い項目で相殺しません。必須項目が未評価なら PASS にはなりません。"
+                          "プログラムが動いたことと、解析結果が科学的に妥当であることは別です。",
+                          "PASS: meets the criterion / CAUTION: minor point / WARNING: check or re-analyse before use / FAIL: analysis failed or misses the criterion / "
+                          "NOT EVALUATED: could not be or was not evaluated. The overall verdict is the worst item; good items never offset bad ones, and a required "
+                          "item left unevaluated keeps it from PASS. A program that ran is not the same as a valid result."))
+            for group in qc_groups:
+                st.markdown(f"**{QC.ICONS[group.overall]} {group.name} — {group.overall}**")
+                shown = [{ui("項目", "Item"): r["item"],
+                          ui("判定", "Verdict"): f"{QC.ICONS[r['status']]} {r['status']}" + ("" if r["required"] else ui("（参考）", " (ref.)")),
+                          ui("値", "Value"): r["value"], ui("基準", "Criterion"): r["criterion"],
+                          ui("理由・場所", "Reason / where"): (r["reason"] + (f" [{r['location']}]" if r["location"] else ""))}
+                         for r in QC.as_records([group], _lang_code)]
+                st.markdown(markdown_table(shown))
+                if group.log:
+                    st.caption(ui("実施した処理（順に）: ", "Processing, in order: ") + " → ".join(entry[0 if _lang_code == "ja" else 1] for entry in group.log))
+            _todo = []
+            for group in qc_groups:
+                for check in group.checks:
+                    if check.status in (QC.FAIL, QC.WARNING) or (check.status == QC.NOT_EVALUATED and check.required):
+                        _record = check.text(_lang_code)
+                        _todo.append(f"- {group.name}: **{_record['item']}** — {_record['reason'] or _record['criterion']}")
+            if _todo:
+                st.markdown(ui("**確認が必要な事項**", "**To check**") + "\n" + "\n".join(dict.fromkeys(_todo)))
+            _assumptions = sorted({check.text(_lang_code)["item"] for group in qc_groups for check in group.checks
+                                   if check.status == QC.NOT_EVALUATED and not check.required})
+            if _assumptions:
+                st.caption(ui("未評価の項目・前提（判定に含めていません）: ", "Not evaluated (not part of the verdict): ") + ", ".join(_assumptions))
+            st.download_button(ui("📥 QC を CSV で保存", "📥 Save the QC as CSV"),
+                               pd.DataFrame(QC.as_records(qc_groups, _lang_code)).to_csv(index=False).encode("utf-8-sig"),
+                               file_name="uvvisnir_qc.csv", mime="text/csv", **FULL_WIDTH["download_button"])
+            st.download_button(ui("📥 解析条件と QC を JSON で保存", "📥 Save conditions and QC as JSON"),
+                               json.dumps(analysis_document(), ensure_ascii=False, indent=1, default=str).encode("utf-8"),
+                               file_name="uvvisnir_analysis.json", mime="application/json", **FULL_WIDTH["download_button"])
+        if qc_overall in (QC.WARNING, QC.FAIL):
+            st.warning(ui(f"QC: {qc_overall}。結果を使う前に「QC Report」を確認してください。", f"QC: {qc_overall}. Check the QC Report before using the results."))
+
+        st.sidebar.download_button(ui("📥 描いた数値を CSV で保存", "📥 Save the plotted values as CSV"), plotted_csv(),
+                                   file_name="uvvisnir_plotted_values.csv", mime="text/csv", **FULL_WIDTH["download_button"],
+                                   help=ui("図に描いた値（換算・正規化・オフセット後）と、正規化前の換算値・波長を、スペクトルごとに並べます。先頭行に QC の総合判定を書きます。",
+                                           "The plotted values (after conversion, normalisation and offsets), the converted values before normalisation and the wavelengths, per spectrum. The first line carries the overall QC verdict."))
         st.sidebar.download_button(ui("📥 PDF として保存", "📥 Save as PDF"), data=pdf_bytes, file_name="uvvisnir_result.pdf", mime="application/pdf", **FULL_WIDTH["download_button"])
         st.sidebar.download_button(ui("📥 SVG として保存", "📥 Save as SVG"), data=svg_bytes, file_name="uvvisnir_result.svg", mime="image/svg+xml", **FULL_WIDTH["download_button"])
         if not _raster_ok:

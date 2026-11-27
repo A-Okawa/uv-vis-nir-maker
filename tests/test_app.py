@@ -362,6 +362,136 @@ class LegendFitTests(unittest.TestCase):
         self.assertGreater(box[2] - box[0], 2.5 * (box[3] - box[1]), "three columns: wider than tall")
 
 
+def synthetic_gap_csv(eg=3.0, background=0.0, noise=0.0, seed=1):
+    """A synthetic absorbance spectrum of a direct gap (not a measurement)."""
+    e = np.linspace(1.6, 4.6, 301)
+    tauc_value = np.clip(e - eg, 0, None) * 0.16 + background * (1 + 0.4 * e)
+    absorbance = np.sqrt(tauc_value) / e + np.random.default_rng(seed).normal(0, noise, len(e))
+    rows = sorted(zip(EV_NM / e, absorbance))
+    return ("Wavelength (nm),Abs\n" + "\n".join(f"{x:.4f},{a:.6f}" for x, a in rows)).encode()
+
+
+TAUC = {"y_mode": "tauc", "xrange": (260.0, 780.0), "tauc_range": (3.3, 4.2)}
+
+
+class QualityReportTests(unittest.TestCase):
+    def test_initial_fit_range_is_not_evaluated_and_marked_on_the_figure(self):
+        at = harness.run_app({"synthetic_gap.csv": synthetic_gap_csv()}, {"y_mode": "tauc", "xrange": (260.0, 780.0)})
+        r = harness.report(at)
+        self.assertEqual(r["qc_overall"], "NOT EVALUATED")
+        self.assertTrue(any("(QC: NOT EVALUATED)" in t for t in r["mpl_texts"]), r["mpl_texts"])
+        self.assertTrue(any("NOT EVALUATED" in e.label for e in at.expander), "the QC Report title carries the verdict")
+        at.slider(key="tauc_range").set_value((3.3, 4.2)).run()
+        r = harness.report(at)
+        self.assertTrue(at.session_state["tauc_range_set"], "moving the slider marks the range as chosen")
+        self.assertEqual(r["qc_overall"], "PASS")
+        self.assertEqual(r["mpl_texts"], ["$E_\\mathrm{g}$ = 3.00 eV"])
+        self.assertAlmostEqual(r["curves"][0][8], 3.0, places=3)
+
+    def test_fit_ignores_normalisation_and_the_line_is_drawn_through_it(self):
+        bg = synthetic_gap_csv(background=0.02)
+        plain_run = harness.report(harness.run_app({"synthetic_bg.csv": bg}, {**TAUC, "tauc_range_set": True}))
+        for mode in ("max", "minmax", "area"):
+            r = harness.report(harness.run_app({"synthetic_bg.csv": bg}, {**TAUC, "tauc_range_set": True, "normalize_mode": mode}))
+            self.assertAlmostEqual(r["curves"][0][8], plain_run["curves"][0][8], places=12, msg=mode)
+        r = harness.report(harness.run_app({"synthetic_bg.csv": bg}, {**TAUC, "tauc_range_set": True, "normalize_mode": "minmax"}))
+        drawn = r["mpl_lines"][0]
+        self.assertAlmostEqual(min(v for v in drawn[4] if v == v), 0.0, places=9, msg="minmax: the curve's minimum is 0")
+        self.assertEqual(len(r["fits"]), 1)
+
+    def test_baseline_method_recovers_the_gap_under_a_background(self):
+        at = harness.run_app({"synthetic_bg.csv": synthetic_gap_csv(background=0.02)},
+                             {**TAUC, "tauc_range_set": True, "tauc_baseline": True, "tauc_baseline_range": (2.0, 2.9),
+                              "tauc_baseline_set": True, "tauc_eg_method": "baseline"})
+        r = harness.report(at)
+        name, fit, dependence, bl = r["fits"][0]
+        self.assertLess(fit["eg"], 2.95)
+        self.assertAlmostEqual(bl["eg"], 3.0, places=2)
+        self.assertEqual(r["qc"][name][1]["baseline"][0], "CAUTION")
+        self.assertTrue(any("3.00 eV" in t for t in r["mpl_texts"]), "the figure shows the baseline-crossing value")
+        self.assertTrue(any("ベースライン交点" in m.value for m in at.markdown), "both values are in the table")
+
+    def test_failed_fit_gives_no_number(self):
+        at = harness.run_app({"synthetic_gap.csv": synthetic_gap_csv()}, {**TAUC, "tauc_range": (1.7, 2.6), "tauc_range_set": True})
+        r = harness.report(at)
+        self.assertIsNone(r["curves"][0][8])
+        self.assertEqual(r["qc_overall"], "FAIL")
+        self.assertEqual([t for t in r["mpl_texts"] if "E_" in t], [])
+        self.assertTrue(any("| — |" in m.value for m in at.markdown))
+        self.assertTrue(any("FAIL" in w.value for w in at.warning))
+
+    def test_gaps_for_values_that_do_not_exist(self):
+        opaque = ("Wavelength (nm),%T\n" + "\n".join(f"{x},{max(-0.3, (x - 400) * 0.2):.3f}" for x in range(300, 801, 5))).encode()
+        at = harness.run_app({"synthetic_opaque.csv": opaque}, {"y_mode": "A"})
+        r = harness.report(at)
+        y = r["mpl_lines"][0][4]
+        self.assertEqual(sum(v != v for v in y), 21, "21 points with T ≤ 0 are gaps (NaN)")
+        self.assertLess(max(v for v in y if v == v), 4)
+        status, value, where = r["qc"]["synthetic_opaque"][1]["conversion"]
+        self.assertEqual((status, value), ("CAUTION", "21"))
+        self.assertEqual(where, "300–400 nm (21)")
+        self.assertIn("synthetic_opaque,300", r["plotted_csv"].replace(".0,", ","))
+        self.assertTrue(r["plotted_csv"].startswith("# UV-Vis-NIR Maker"))
+
+    def test_input_problems_are_reported_with_locations(self):
+        broken = b"nm\t%T\n400\t50\n410\t51\n420\tOVER\n430\t53\n440\t54\n"
+        letters = b"Wavelength (nm),A\n400,12.0\n500,15.0\n600,20.0\n"
+        at = harness.run_app({"synthetic_over.txt": broken, "synthetic_letters.csv": letters})
+        r = harness.report(at)
+        warnings = [(index, checks["broken_rows"][0]) for index, name, overall, checks in r["qc_list"] if "broken_rows" in checks]
+        self.assertEqual([w[0] for w in warnings], [0, 1], "both halves of the split file, kept apart although they share a name")
+        self.assertTrue(all(status == "WARNING" for _, status in warnings))
+        self.assertEqual(r["curve_status"], {0: "WARNING", 1: "WARNING", 2: "WARNING"})
+        self.assertEqual(r["qc"]["synthetic_letters"][1]["value_kind"][0], "WARNING")
+        at = harness.rerun(at, {"ymode_2": "T%"})
+        r = harness.report(at)
+        self.assertEqual(r["qc"]["synthetic_letters"][1]["value_kind"][0], "PASS", "set by hand for this spectrum")
+
+    def test_normalisation_that_cannot_be_done_is_a_warning(self):
+        files = {"synthetic_long.csv": b"Wavelength (nm),%T\n300,40.0\n400,50.0\n500,60.0\n600,65.0\n800,70.0\n",
+                 "synthetic_short.csv": b"Wavelength (nm),%T\n600,50.0\n700,60.0\n800,70.0\n"}
+        at = harness.run_app(files, {"normalize_mode": "at", "norm_at": 400.0, "xrange": (300.0, 800.0)})
+        r = harness.report(at)
+        self.assertEqual(r["qc"]["synthetic_long"][1]["normalization"][0], "PASS")
+        self.assertEqual(r["qc"]["synthetic_short"][1]["normalization"][0], "WARNING", "400 nm is outside the short spectrum")
+        self.assertTrue(any("400 nm is outside" in line for line in r["qc_log"]["synthetic_short"]))
+        self.assertTrue(any("正規化・オフセット" in c.value for c in at.caption), "the y-axis notice")
+        zero = harness.report(harness.run_app({"synthetic_zero.csv": b"Wavelength (nm),Abs\n400,0.0\n500,0.0\n600,0.0\n"}, {"normalize_mode": "max"}))
+        self.assertEqual(zero["qc"]["synthetic_zero"][1]["normalization"][0], "WARNING")
+
+    def test_thresholds_change_the_verdict_and_are_saved(self):
+        csv = synthetic_gap_csv(noise=0.002)
+        r = harness.report(harness.run_app({"synthetic_noisy.csv": csv}, {**TAUC, "tauc_range_set": True}))
+        name = "synthetic_noisy"
+        delta = float(r["qc"][name][1]["range_dependence"][1].split()[0])
+        strict = harness.run_app({"synthetic_noisy.csv": csv}, {**TAUC, "tauc_range_set": True,
+                                                                 "qc_eg_shift_caution": delta / 2, "qc_eg_shift_warning": delta * 0.9})
+        r = harness.report(strict)
+        self.assertEqual(r["qc"][name][1]["range_dependence"][0], "WARNING")
+        self.assertAlmostEqual(r["session"]["settings"]["qc_eg_shift_caution"], delta / 2)
+
+    def test_reports_carry_inputs_versions_and_conditions(self):
+        files = {"synthetic_gap.csv": synthetic_gap_csv()}
+        r = harness.report(harness.run_app(files, {**TAUC, "tauc_range_set": True, "smooth_on": True}))
+        doc = r["analysis"]
+        self.assertEqual(doc["app"]["name"], "UV-Vis-NIR Maker")
+        self.assertIn("numpy", doc["app"]["libraries"])
+        self.assertEqual(doc["inputs"][0]["sha256"], __import__("hashlib").sha256(files["synthetic_gap.csv"]).hexdigest())
+        self.assertEqual(doc["settings"]["tauc_range"], [3.3, 4.2])
+        self.assertEqual(doc["fits"][0]["method"], "unweighted least squares on values before normalisation")
+        self.assertTrue(any("Savitzky" in step["en"] for step in doc["spectra"][0]["processing"]))
+        json.dumps(doc, allow_nan=False)
+        self.assertEqual(r["session"]["provenance"]["version"], doc["app"]["version"])
+        log = r["qc_log"]["synthetic_gap"]
+        order = [next(k for k, line in enumerate(log) if line.startswith(p)) for p in ("read", "kind", "Savitzky", "wavelength range", "Tauc", "line fit")]
+        self.assertEqual(order, sorted(order), log)
+
+    def test_english_panel(self):
+        at = harness.run_app({"synthetic_gap.csv": synthetic_gap_csv()}, {**TAUC, "tauc_range_set": True}, language="English")
+        self.assertFalse(at.exception, [e.message for e in at.exception])
+        self.assertTrue(any("Range dependence" in m.value for m in at.markdown))
+
+
 class LanguageTests(unittest.TestCase):
     def test_english_screen_and_switching_keeps_the_work(self):
         at = harness.run_app(harness.data_files("hitachi_like.txt"), {"palette": "greens"}, language="English")

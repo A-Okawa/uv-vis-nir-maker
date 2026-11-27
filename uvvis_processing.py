@@ -9,6 +9,8 @@
   and for the NIR solar reflectance of pigments.
 
 Nothing here changes the stored data of a spectrum; every function returns new arrays.
+Values that a conversion cannot give (absorbance of T ≤ 0, F(R) of R ≤ 0 or R > 1, R of F(R) < 0)
+come back as NaN, never as a stand-in number; the app draws them as gaps and reports them.
 """
 
 from __future__ import annotations
@@ -34,8 +36,6 @@ Y_MODE_LABELS = {"T": "Transmittance (%)", "A": "Absorbance", "R": "Reflectance 
 TAUC_EXPONENTS = {"direct": 2.0, "indirect": 0.5, "direct_forbidden": 2.0 / 3.0, "indirect_forbidden": 1.0 / 3.0}
 TAUC_LABELS = {"direct": "(<i>αhν</i>)^{2} (a.u.)", "indirect": "(<i>αhν</i>)^{1/2} (a.u.)",
                "direct_forbidden": "(<i>αhν</i>)^{2/3} (a.u.)", "indirect_forbidden": "(<i>αhν</i>)^{1/3} (a.u.)"}
-_T_FLOOR = 1e-12                         # transmittance below this is treated as this (A would be infinite)
-_R_FLOOR = 1e-9
 _trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")      # NumPy 2 renamed trapz
 
 
@@ -77,6 +77,22 @@ def _check_mode(mode: str):
         raise ValueError(f"Unknown ordinate kind '{mode}'.")
 
 
+def invalid_for_conversion(y, from_mode: str, from_percent: bool, to_mode: str) -> np.ndarray:
+    """Points whose converted value does not exist: T ≤ 0 → A; R ≤ 0 or R > 1 → F(R); F(R) < 0 → R."""
+    y = np.asarray(y, dtype=float)
+    bad = ~np.isfinite(y)
+    if from_mode == "T" and to_mode == "A":
+        bad |= y <= 0
+    elif from_mode == "R" and to_mode == "KM":
+        r = y / 100.0 if from_percent else y
+        bad |= (r <= 0) | (r > 1)
+    elif from_mode == "KM" and to_mode == "R":
+        bad |= y < 0
+    elif from_mode == "A" and to_mode == "KM" or from_mode == "KM" and to_mode == "A":
+        bad[:] = True
+    return bad
+
+
 def transmittance_fraction(y, mode: str, percent: bool) -> np.ndarray:
     """T as a fraction (0–1) from T or A values."""
     y = np.asarray(y, dtype=float)
@@ -93,8 +109,10 @@ def reflectance_fraction(y, mode: str, percent: bool) -> np.ndarray:
     if mode == "R":
         return y / 100.0 if percent else y.copy()
     if mode == "KM":
-        f = np.maximum(y, 0.0)
-        return 1.0 + f - np.sqrt(f * f + 2.0 * f)
+        f = np.where(y >= 0, y, np.nan)                   # F(R) < 0 has no reflectance
+        with np.errstate(invalid="ignore"):
+            # 1 + f − √(f² + 2f), written without the cancellation that loses it for large f
+            return 1.0 / (1.0 + f + np.sqrt(f * f + 2.0 * f))
     raise ValueError("Reflectance can be derived from reflectance or the Kubelka–Munk function only.")
 
 
@@ -109,15 +127,16 @@ def convert_y(y, from_mode: str, from_percent: bool, to_mode: str, to_percent: b
         t = transmittance_fraction(y, from_mode, from_percent)
         if to_mode == "T":
             return t * 100.0 if to_percent else t
-        with np.errstate(divide="ignore"):
-            return -np.log10(np.maximum(t, _T_FLOOR))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(t > 0, -np.log10(np.where(t > 0, t, 1.0)), np.nan)
     if to_mode not in ("R", "KM"):
         raise ValueError("Reflectance / Kubelka–Munk cannot be converted to transmittance.")
     r = reflectance_fraction(y, from_mode, from_percent)
     if to_mode == "R":
         return r * 100.0 if to_percent else r
-    r = np.clip(r, _R_FLOOR, 1.0)
-    return (1.0 - r) ** 2 / (2.0 * r)
+    valid = (r > 0) & (r <= 1)
+    safe = np.where(valid, r, 1.0)
+    return np.where(valid, (1.0 - safe) ** 2 / (2.0 * safe), np.nan)
 
 
 def kubelka_munk(r, percent: bool = True) -> np.ndarray:
@@ -137,40 +156,141 @@ def absorption_like(y, mode: str, percent: bool) -> np.ndarray:
     return convert_y(y, mode, percent, "KM")
 
 
-def tauc_transform(x_nm, y, mode: str, percent: bool, transition: str = "direct") -> tuple[np.ndarray, np.ndarray]:
-    """(hν in eV, (αhν)^(1/n)) for a Tauc plot; points ordered by increasing energy."""
+def tauc_transform(x_nm, y, mode: str, percent: bool, transition: str = "direct", details: bool = False):
+    """(hν in eV, (αhν)^(1/n)) for a Tauc plot; points ordered by increasing energy.
+
+    A negative absorption-like value (absorbance or F(R) below zero, i.e. below the instrument's baseline)
+    is set to 0 before the power, since a fractional power of a negative number does not exist. With
+    ``details=True`` a third array marks those points so that the app can report them.
+    """
     if transition not in TAUC_EXPONENTS:
         raise ValueError(f"Unknown transition '{transition}'.")
     x_nm = np.asarray(x_nm, dtype=float)
     alpha = absorption_like(y, mode, percent)
     energy = EV_NM / x_nm
+    product = alpha * energy
+    clipped = np.isfinite(product) & (product < 0)
     with np.errstate(invalid="ignore"):
-        value = np.power(np.maximum(alpha * energy, 0.0), TAUC_EXPONENTS[transition])
+        value = np.power(np.where(clipped, 0.0, product), TAUC_EXPONENTS[transition])
     order = np.argsort(energy, kind="stable")
+    if details:
+        return energy[order], value[order], clipped[order]
     return energy[order], value[order]
+
+
+def line_fit(energy, value, e_low: float, e_high: float) -> dict:
+    """Ordinary least-squares line through the finite points with e_low ≤ hν ≤ e_high, with its statistics.
+
+    Returns {'ok', 'reason', 'n', 'slope', 'intercept', 'eg' (zero crossing), 'r2', 'se_slope', 'se_intercept',
+    'se_eg', 'curvature_pct', 'e_low', 'e_high', 'e_min', 'e_max'}. 'ok' is False with a reason when fewer than
+    three points lie in the range ('points') or the slope is not positive ('slope'); no numbers are made up then.
+    se_eg propagates the slope/intercept covariance (σ² from the residuals, n − 2 degrees of freedom); it treats
+    the residuals as independent, so it is a lower bound when they are correlated (e.g. after smoothing).
+    curvature_pct is the amplitude of a quadratic fitted to the residuals, as a percentage of the line's rise
+    over the fitted points (needs four points).
+    """
+    energy, value = np.asarray(energy, dtype=float), np.asarray(value, dtype=float)
+    if not (math.isfinite(e_low) and math.isfinite(e_high)) or e_low >= e_high:
+        raise ValueError("The fit range must be two increasing finite energies.")
+    inside = (energy >= e_low) & (energy <= e_high) & np.isfinite(value) & np.isfinite(energy)
+    n = int(inside.sum())
+    result = {"ok": False, "reason": "", "n": n, "e_low": float(e_low), "e_high": float(e_high)}
+    if n < 3:
+        result["reason"] = "points"
+        return result
+    e, v = energy[inside], value[inside]
+    e_mean, v_mean = float(e.mean()), float(v.mean())
+    sxx = float(np.sum((e - e_mean) ** 2))
+    if sxx <= 0:
+        result["reason"] = "points"
+        return result
+    slope = float(np.sum((e - e_mean) * (v - v_mean)) / sxx)
+    intercept = v_mean - slope * e_mean
+    result.update(slope=slope, intercept=intercept, e_min=float(e.min()), e_max=float(e.max()))
+    if not slope > 0:
+        result["reason"] = "slope"
+        return result
+    residuals = v - (slope * e + intercept)
+    ssr = float(np.sum(residuals ** 2))
+    total = float(np.sum((v - v_mean) ** 2))
+    sigma2 = ssr / (n - 2) if n > 2 else math.nan
+    var_s = sigma2 / sxx
+    var_c = sigma2 * (1.0 / n + e_mean ** 2 / sxx)
+    cov_sc = -e_mean * sigma2 / sxx
+    eg = -intercept / slope
+    var_eg = var_c / slope ** 2 + (intercept ** 2 / slope ** 4) * var_s - 2.0 * intercept / slope ** 3 * cov_sc
+    curvature = math.nan
+    if n >= 4:
+        half = (float(e.max()) - float(e.min())) / 2.0
+        t = (e - (float(e.max()) + float(e.min())) / 2.0) / half
+        q2 = float(np.polyfit(t, residuals, 2)[0])
+        rise = slope * (float(e.max()) - float(e.min()))
+        curvature = 100.0 * abs(q2) / rise if rise > 0 else math.nan
+    result.update(ok=True, eg=float(eg), r2=1.0 - ssr / total if total > 0 else 1.0,
+                  se_slope=math.sqrt(var_s), se_intercept=math.sqrt(var_c), se_eg=math.sqrt(max(var_eg, 0.0)),
+                  curvature_pct=curvature)
+    return result
 
 
 def tauc_fit(energy, value, e_low: float, e_high: float) -> dict | None:
     """A least-squares line through the points with e_low ≤ hν ≤ e_high, extrapolated to zero.
 
-    Returns {'slope', 'intercept', 'eg', 'r2', 'n', 'e_low', 'e_high'} or None when fewer than
+    Returns the line_fit dict (slope, intercept, eg, r2, n, standard errors, …) or None when fewer than
     three points lie in the range or the slope is not positive (no absorption edge there).
     """
-    energy, value = np.asarray(energy, dtype=float), np.asarray(value, dtype=float)
-    if not (math.isfinite(e_low) and math.isfinite(e_high)) or e_low >= e_high:
-        raise ValueError("The fit range must be two increasing finite energies.")
-    inside = (energy >= e_low) & (energy <= e_high) & np.isfinite(value)
+    fit = line_fit(energy, value, e_low, e_high)
+    return fit if fit["ok"] else None
+
+
+def range_dependence(energy, value, e_low: float, e_high: float, fraction: float = 0.1) -> dict:
+    """E_g when each end of the fit range moves by ±fraction of its width (four refits).
+
+    Returns {'eg', 'variants': [(low, high, eg or None)], 'delta' (largest |change|, NaN if no refit worked)}.
+    """
+    base = tauc_fit(energy, value, e_low, e_high)
+    width = e_high - e_low
+    step = fraction * width
+    variants = []
+    for low, high in ((e_low - step, e_high), (e_low + step, e_high), (e_low, e_high - step), (e_low, e_high + step)):
+        fit = tauc_fit(energy, value, low, high) if low < high else None
+        variants.append((float(low), float(high), fit["eg"] if fit else None))
+    shifts = [abs(eg - base["eg"]) for _, _, eg in variants if eg is not None] if base else []
+    return {"eg": base["eg"] if base else math.nan, "variants": variants, "delta": max(shifts) if shifts else math.nan}
+
+
+def baseline_intersection(energy, value, edge: dict, b_low: float, b_high: float) -> dict:
+    """E_g as the crossing of the edge line with a line fitted below the edge (the baseline method).
+
+    With sub-gap absorption the edge line's zero crossing lies below the gap; the crossing with the
+    sloping baseline corrects for it (Makuła, Pacia & Macyk, J. Phys. Chem. Lett. 9, 6814 (2018)).
+    Returns {'ok', 'reason', 'eg', 'baseline' (line_fit dict)}; reasons: 'edge' (no edge fit), 'overlap'
+    (baseline range reaches into the fit range), 'points', 'parallel' (baseline not flatter than the edge).
+    """
+    result = {"ok": False, "reason": "", "eg": math.nan, "baseline": None}
+    if not edge or not edge.get("ok"):
+        result["reason"] = "edge"
+        return result
+    if not b_low < b_high:
+        raise ValueError("The baseline range must be two increasing finite energies.")
+    if b_high > edge["e_low"]:
+        result["reason"] = "overlap"
+        return result
+    inside = (np.asarray(energy) >= b_low) & (np.asarray(energy) <= b_high) & np.isfinite(np.asarray(value, dtype=float))
     if int(inside.sum()) < 3:
-        return None
-    e, v = energy[inside], value[inside]
-    slope, intercept = np.polyfit(e, v, 1)
-    if not slope > 0:
-        return None
-    predicted = slope * e + intercept
-    total = float(np.sum((v - v.mean()) ** 2))
-    r2 = 1.0 - float(np.sum((v - predicted) ** 2)) / total if total > 0 else 1.0
-    return {"slope": float(slope), "intercept": float(intercept), "eg": float(-intercept / slope),
-            "r2": r2, "n": int(inside.sum()), "e_low": float(e_low), "e_high": float(e_high)}
+        result["reason"] = "points"
+        return result
+    e, v = np.asarray(energy, dtype=float)[inside], np.asarray(value, dtype=float)[inside]
+    e_mean = float(e.mean())
+    sxx = float(np.sum((e - e_mean) ** 2))
+    slope = float(np.sum((e - e_mean) * (v - v.mean())) / sxx) if sxx > 0 else math.nan
+    intercept = float(v.mean()) - slope * e_mean
+    baseline = {"slope": slope, "intercept": intercept, "n": int(inside.sum()), "e_low": float(b_low), "e_high": float(b_high)}
+    result["baseline"] = baseline
+    if not math.isfinite(slope) or slope >= edge["slope"]:
+        result["reason"] = "parallel"
+        return result
+    result.update(ok=True, eg=float((intercept - edge["intercept"]) / (edge["slope"] - slope)))
+    return result
 
 
 # ------------------------------------------------------------------------------------------- processing
@@ -189,45 +309,88 @@ def smooth(y, window: int = 11, order: int = 3) -> np.ndarray:
     return savgol_filter(y, window, order)
 
 
-def normalize(x_nm, y, mode: str = "none", window=None, at: float | None = None) -> np.ndarray:
-    """Scale a curve: 'none', 'max' (maximum = 1), 'window' (maximum within window = 1), 'minmax'
-    (minimum 0, maximum 1), 'at' (value at wavelength ``at`` = 1), 'area' (unit area)."""
+def normalization_affine(x_nm, y, mode: str = "none", window=None, at: float | None = None) -> dict:
+    """How ``normalize`` scales a curve: y_norm = scale · y + shift, the mode actually applied, and a note
+    when it could not do what was asked ('window' without points falls back to 'max'; 'at' outside the
+    data or at a zero value, and a zero maximum or area, leave the curve unscaled)."""
     x_nm, y = np.asarray(x_nm, dtype=float), np.asarray(y, dtype=float)
+    result = {"scale": 1.0, "shift": 0.0, "applied": "none", "requested": mode, "note": ""}
     if mode == "none" or not len(y):
-        return y.copy()
+        return result
     finite = np.isfinite(y)
     if not finite.any():
-        return y.copy()
+        result["note"] = "no finite values"
+        return result
     if mode == "max":
         top = float(np.max(np.abs(y[finite])))
-        return y / top if top > 0 else y.copy()
+        if top > 0:
+            result.update(scale=1.0 / top, applied="max")
+        else:
+            result["note"] = "maximum is 0"
+        return result
     if mode == "window":
         if window is None:
-            return normalize(x_nm, y, "max")
+            out = normalization_affine(x_nm, y, "max")
+            out.update(requested="window", note="no window given; maximum of the whole curve used")
+            return out
         lo, hi = sorted((float(window[0]), float(window[1])))
         inside = finite & (x_nm >= lo) & (x_nm <= hi)
         if not inside.any():
-            return normalize(x_nm, y, "max")
+            out = normalization_affine(x_nm, y, "max")
+            out.update(requested="window", note=f"no points within {lo:g}–{hi:g} nm; maximum of the whole curve used")
+            return out
         top = float(np.max(np.abs(y[inside])))
-        return y / top if top > 0 else y.copy()
+        if top > 0:
+            result.update(scale=1.0 / top, applied="window")
+        else:
+            result["note"] = "maximum within the window is 0"
+        return result
     if mode == "minmax":
         low, high = float(np.min(y[finite])), float(np.max(y[finite]))
-        return (y - low) / (high - low) if high > low else y - low
+        if high > low:
+            result.update(scale=1.0 / (high - low), shift=-low / (high - low), applied="minmax")
+        else:
+            result.update(shift=-low, applied="minmax", note="constant curve; only shifted to 0")
+        return result
     if mode == "at":
         if at is None:
-            return normalize(x_nm, y, "max")
-        value = interpolate_at(x_nm, y, float(at))
-        return y / value if value and math.isfinite(value) and value != 0 else y.copy()
+            out = normalization_affine(x_nm, y, "max")
+            out.update(requested="at", note="no wavelength given; maximum of the whole curve used")
+            return out
+        value = interpolate_at(x_nm[finite], y[finite], float(at))
+        if math.isfinite(value) and value != 0:
+            result.update(scale=1.0 / value, applied="at")
+        elif not math.isfinite(value):
+            result["note"] = f"{float(at):g} nm is outside the data; not normalised"
+        else:
+            result["note"] = f"the value at {float(at):g} nm is 0; not normalised"
+        return result
     if mode == "area":
         order = np.argsort(x_nm)
         area = float(_trapz(np.abs(y[order][finite[order]]), x_nm[order][finite[order]]))
-        return y / area if area > 0 else y.copy()
+        if area > 0:
+            result.update(scale=1.0 / area, applied="area")
+        else:
+            result["note"] = "area is 0"
+        return result
     raise ValueError(f"Unknown normalisation '{mode}'.")
 
 
+def normalize(x_nm, y, mode: str = "none", window=None, at: float | None = None) -> np.ndarray:
+    """Scale a curve: 'none', 'max' (maximum = 1), 'window' (maximum within window = 1), 'minmax'
+    (minimum 0, maximum 1), 'at' (value at wavelength ``at`` = 1), 'area' (unit area)."""
+    y = np.asarray(y, dtype=float)
+    affine = normalization_affine(x_nm, y, mode, window, at)
+    if affine["scale"] == 1.0 and affine["shift"] == 0.0:
+        return y.copy()
+    return affine["scale"] * y + affine["shift"]
+
+
 def interpolate_at(x, y, x0: float) -> float:
-    """The linearly interpolated value at x0, or NaN outside the data."""
+    """The linearly interpolated value at x0 (from the finite points), or NaN outside the data."""
     x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    keep = np.isfinite(x) & np.isfinite(y)
+    x, y = x[keep], y[keep]
     order = np.argsort(x, kind="stable")
     x, y = x[order], y[order]
     if not len(x) or x0 < x[0] or x0 > x[-1]:
@@ -239,7 +402,12 @@ def detect_peaks(x, y, prominence_fraction: float = 0.05, min_distance: float = 
     """Indices of local maxima (or minima, kind='min') by prominence relative to the curve's span,
     at least ``min_distance`` apart in the units of x."""
     x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
-    if len(y) < 3 or not np.isfinite(y).all() or np.ptp(y) == 0:
+    finite = np.isfinite(x) & np.isfinite(y)
+    if not finite.all():
+        # Peaks of the finite points only (missing points are gaps); indices refer to the full arrays.
+        positions = np.flatnonzero(finite)
+        return positions[detect_peaks(x[finite], y[finite], prominence_fraction, min_distance, kind)]
+    if len(y) < 3 or np.ptp(y) == 0:
         return np.array([], dtype=int)
     from scipy.signal import find_peaks
     signal = -y if kind == "min" else y
@@ -290,33 +458,45 @@ WEIGHTED_BANDS = {
 
 
 def weighted_average(x_nm, y, weight: str, low: float, high: float) -> tuple[float, float]:
+    """(average, coverage) — see weighted_average_detail."""
+    detail = weighted_average_detail(x_nm, y, weight, low, high)
+    return detail["value"], detail["coverage"]
+
+
+def weighted_average_detail(x_nm, y, weight: str, low: float, high: float) -> dict:
     """∫ w(λ) y(λ) dλ / ∫ w(λ) dλ over [low, high] on a 1 nm grid, and the fraction of that band the data covers.
 
     ``weight`` is 'photopic' (CIE ȳ) or 'am15g' (ASTM G173 global tilt); the spectrum is interpolated onto
-    the grid, and where it does not reach, the band is truncated to the covered part (the second value
-    tells how much, 1.0 when the data covers the whole band).
+    the grid, and where it does not reach, the band is truncated to the covered part (``coverage`` tells
+    how much, 1.0 when the data covers the whole band). Returns {'value', 'coverage', 'covered' (low, high)
+    or None, 'out_of_range' (measured points within the covered band outside 0–1), 'points' (measured
+    points within it)}.
     """
+    empty = {"value": math.nan, "coverage": 0.0, "covered": None, "out_of_range": 0, "points": 0}
     x_nm, y = np.asarray(x_nm, dtype=float), np.asarray(y, dtype=float)
     order = np.argsort(x_nm, kind="stable")
     x_nm, y = x_nm[order], y[order]
     finite = np.isfinite(y)
     x_nm, y = x_nm[finite], y[finite]
     if len(x_nm) < 2:
-        return math.nan, 0.0
+        return empty
     wx, wy = photopic_table() if weight == "photopic" else am15g_table()
     lo, hi = max(low, float(x_nm[0]), float(wx[0])), min(high, float(x_nm[-1]), float(wx[-1]))
     if hi - lo < 1.0:
-        return math.nan, 0.0
+        return empty
     grid = np.arange(math.ceil(lo), math.floor(hi) + 1, 1.0)
     if len(grid) < 2:
-        return math.nan, 0.0
+        return empty
     w = np.interp(grid, wx, wy)
     v = np.interp(grid, x_nm, y)
     denominator = float(_trapz(w, grid))
     if denominator <= 0:
-        return math.nan, 0.0
+        return empty
     coverage = (float(grid[-1]) - float(grid[0])) / (high - low)
-    return float(_trapz(w * v, grid)) / denominator, min(1.0, coverage)
+    inside = (x_nm >= grid[0]) & (x_nm <= grid[-1])
+    return {"value": float(_trapz(w * v, grid)) / denominator, "coverage": min(1.0, coverage),
+            "covered": (float(grid[0]), float(grid[-1])), "points": int(inside.sum()),
+            "out_of_range": int(((y < 0) | (y > 1))[inside].sum())}
 
 
 def optical_indices(x_nm, y, mode: str, percent: bool) -> dict:
@@ -327,7 +507,9 @@ def optical_indices(x_nm, y, mode: str, percent: bool) -> dict:
         fraction, quantity = transmittance_fraction(y, mode, percent), "T"
     else:
         fraction, quantity = reflectance_fraction(y, mode, percent), "R"
-    values, coverage = {}, {}
+    values, coverage, covered, out_of_range = {}, {}, {}, {}
     for name, (weight, low, high) in WEIGHTED_BANDS.items():
-        values[name], coverage[name] = weighted_average(x_nm, fraction, weight, low, high)
-    return {"quantity": quantity, "values": values, "coverage": coverage}
+        detail = weighted_average_detail(x_nm, fraction, weight, low, high)
+        values[name], coverage[name] = detail["value"], detail["coverage"]
+        covered[name], out_of_range[name] = detail["covered"], detail["out_of_range"]
+    return {"quantity": quantity, "values": values, "coverage": coverage, "covered": covered, "out_of_range": out_of_range}

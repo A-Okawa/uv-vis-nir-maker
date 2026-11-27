@@ -19,13 +19,16 @@ class ConversionTests(unittest.TestCase):
         np.testing.assert_allclose(a, [1.0, math.log10(2), 0.0], atol=1e-12)
         np.testing.assert_allclose(P.convert_y(a, "A", False, "T", True), t)
         np.testing.assert_allclose(P.convert_y(np.array([0.5]), "T", False, "T", True), [50.0])
-        self.assertTrue(np.isfinite(P.convert_y(np.array([0.0, -1.0]), "T", True, "A")).all(), "T ≤ 0 gives a large finite absorbance")
+        self.assertTrue(np.isnan(P.convert_y(np.array([0.0, -1.0]), "T", True, "A")).all(), "T ≤ 0 has no absorbance: NaN, not a stand-in value")
+        np.testing.assert_array_equal(P.invalid_for_conversion([0.0, -1.0, 50.0], "T", True, "A"), [True, True, False])
 
     def test_reflectance_kubelka_munk_round_trip(self):
         r = np.array([5.0, 50.0, 100.0])
         f = P.kubelka_munk(r)
         np.testing.assert_allclose(f, [(0.95 ** 2) / 0.1, 0.25, 0.0])
         np.testing.assert_allclose(P.convert_y(f, "KM", False, "R", True), r, atol=1e-9)
+        self.assertTrue(np.isnan(P.convert_y([0.0, 100.5], "R", True, "KM")).all(), "R ≤ 0 and R > 100 % have no F(R)")
+        self.assertTrue(np.isnan(P.convert_y([-0.1], "KM", False, "R", True)).all(), "F(R) < 0 has no reflectance")
 
     def test_transmission_and_reflection_do_not_mix(self):
         with self.assertRaises(ValueError):

@@ -35,7 +35,10 @@ SETTINGS = {
     "show_panel": True, "lang_radio": "日本語", "palette": "blues", "palette_reverse": False, "palette_steps": 0, "palette_from": 2,
     "palette_to": 0, "palette_base_color": "#000000", "font_family": "Arial", "line_width": 0.9, "axes_box": False,
     "vis_0": True, "ord_0": 2, "_val_lbl_0": "VO_{2} 20 °C", "sp_color_0": "#0072B2", "ls_0": "dashed", "extra_offset_0": 0.2,
-    "yoff_0": 5.0, "scale_0": 2.0,
+    "yoff_0": 5.0, "scale_0": 2.0, "ymode_0": "R%",
+    "tauc_range_set": True, "tauc_baseline": True, "tauc_baseline_range": (1.5, 2.2), "tauc_baseline_set": False,
+    "tauc_eg_method": "baseline", "qc_min_points": 10, "qc_fit_min_points": 12, "qc_eg_shift_caution": 0.03,
+    "qc_eg_shift_warning": 0.08, "qc_curvature_pct": 2.5, "qc_extrapolation": 1.5, "qc_abs_max": 2.5,
 }
 
 
@@ -58,7 +61,8 @@ class ProjectTests(unittest.TestCase):
                {"sp_color_0": "blue"}, {"ls_0": "wavy"}, {"ord_0": 0}, {"scale_0": 0.0}, {"legend_loc": "nowhere"},
                {"marks_text": "x" * 20001}, {"input_y_mode": "%A"}, {"dpi_export": 450}, {"palette": "rainbow"},
                {"label_side": "上"}, {"lang_radio": "Deutsch"}, {"yrange": (1.0, 1.0)}, {"peak_kind": "both"},
-               {"smooth_window": 5.5}, {"palette_group_hues": ["paper"]}, {"palette_group_hues": []}, {"palette_group_size": 13}, {"legend_ncol": 0}, {"margin_left": 0.9, "margin_right": 0.5}]
+               {"smooth_window": 5.5}, {"palette_group_hues": ["paper"]}, {"ymode_0": "X"}, {"tauc_eg_method": "midpoint"}, {"qc_abs_max": 0.0},
+               {"qc_fit_min_points": 2}, {"tauc_baseline_range": (2.0, 2.0)}, {"tauc_range_set": "yes"}, {"palette_group_hues": []}, {"palette_group_size": 13}, {"legend_ncol": 0}, {"margin_left": 0.9, "margin_right": 0.5}]
         for settings in bad:
             with self.subTest(settings=settings), self.assertRaises(ProjectError):
                 clean_settings({**SETTINGS, **settings})
@@ -86,6 +90,9 @@ class ProjectTests(unittest.TestCase):
         a = encode_project({"a.csv": b"1 2\n3 4\n"}, SETTINGS)
         b = encode_project({"a.csv": b"1 2\n3 4\n"}, SETTINGS)
         self.assertEqual(project_fingerprint(a), project_fingerprint(b))
+        with_provenance = encode_project({"a.csv": b"1 2\n3 4\n"}, SETTINGS, {"version": "9"})
+        self.assertEqual(json.loads(with_provenance)["provenance"], {"version": "9"})
+        self.assertEqual(project_fingerprint(a), project_fingerprint(with_provenance), "versions do not count as a change of the work")
         c = encode_project({"a.csv": b"1 2\n3 4\n"}, {**SETTINGS, "global_offset": 1.5})
         self.assertNotEqual(project_fingerprint(a), project_fingerprint(c))
 

@@ -33,6 +33,9 @@ LINE_STYLES = ("solid", "dashed", "dotted", "dashdot")
 GLOBAL_KEYS = (
     # axes and arrangement
     "xrange", "x_unit", "y_mode", "y_percent", "tauc_transition", "tauc_fit", "tauc_range", "show_eg",
+    "tauc_range_set", "tauc_baseline", "tauc_baseline_range", "tauc_baseline_set", "tauc_eg_method",
+    "qc_min_points", "qc_fit_min_points", "qc_eg_shift_caution", "qc_eg_shift_warning", "qc_curvature_pct",
+    "qc_extrapolation", "qc_abs_max",
     "normalize_mode", "norm_window", "norm_at", "stack", "global_offset",
     "show_legend", "legend_loc", "legend_ncol", "legend_fit", "yrange_auto", "yrange", "y_major_tick", "show_yticks",
     "major_tick", "show_minor", "minor_tick", "x_label", "y_label",
@@ -52,8 +55,8 @@ GLOBAL_KEYS = (
     "palette", "palette_reverse", "palette_steps", "palette_from", "palette_to", "palette_base_color",
     "palette_group_size", "palette_group_hues",
 ) + tuple(STYLE_KEYS)
-PATTERN_KEY = re.compile(r"(?:vis|ord|_val_lbl|sp_color|extra_offset|yoff|scale|ls)_\d+$")
-BOOL_KEYS = {"y_percent", "tauc_fit", "show_eg", "stack", "show_legend", "yrange_auto", "show_yticks", "show_minor",
+PATTERN_KEY = re.compile(r"(?:vis|ord|_val_lbl|sp_color|extra_offset|yoff|scale|ls|ymode)_\d+$")
+BOOL_KEYS = {"tauc_range_set", "tauc_baseline", "tauc_baseline_set", "y_percent", "tauc_fit", "show_eg", "stack", "show_legend", "yrange_auto", "show_yticks", "show_minor",
              "smooth_on", "show_peaks", "peak_label_rotate", "marks_show_value", "bands_label", "show_zoom",
              "show_indices", "show_side_labels", "show_panel", "palette_reverse", "legend_fit"}
 BOUNDS = {
@@ -68,9 +71,13 @@ BOUNDS = {
     "font_size": (4, 28), "tick_font_size": (4, 28), "legend_font_size": (4, 28),
     "palette_steps": (0, 12), "palette_from": (1, 10000), "palette_to": (0, 10000),
     "palette_group_size": (0, 12), "legend_ncol": (1, 6),
+    "qc_min_points": (2, 100000), "qc_fit_min_points": (3, 100000), "qc_eg_shift_caution": (0.0, 5.0),
+    "qc_eg_shift_warning": (0.0, 5.0), "qc_curvature_pct": (0.0, 100.0), "qc_extrapolation": (0.0, 100.0),
+    "qc_abs_max": (0.1, 10.0),
 }
 INT_KEYS = {"smooth_window", "smooth_order", "peak_decimals", "marks_decimals", "marks_fontsize", "annotation_font_size",
-            "indices_decimals", "label_fontsize", "palette_steps", "palette_from", "palette_to", "palette_group_size", "legend_ncol"}
+            "indices_decimals", "label_fontsize", "palette_steps", "palette_from", "palette_to", "palette_group_size", "legend_ncol",
+            "qc_min_points", "qc_fit_min_points"}
 MAX_AXIS_LABEL = 500
 MAX_MARKS_TEXT = 20000
 
@@ -114,7 +121,7 @@ def clean_settings(settings: dict) -> dict:
             valid = _pair(value, X_LIMITS)
             if valid:
                 value = tuple(float(v) for v in value)
-        elif key == "tauc_range":
+        elif key in ("tauc_range", "tauc_baseline_range"):
             valid = _pair(value, ENERGY_LIMITS)
             if valid:
                 value = tuple(float(v) for v in value)
@@ -130,6 +137,10 @@ def clean_settings(settings: dict) -> dict:
             valid = value in INPUT_Y_MODES
         elif key == "tauc_transition":
             valid = value in TAUC_TRANSITIONS
+        elif key == "tauc_eg_method":
+            valid = value in ("axis", "baseline")
+        elif key.startswith("ymode_"):
+            valid = value in ("auto",) + INPUT_Y_MODES[1:]
         elif key == "normalize_mode":
             valid = value in NORMALIZE_MODES
         elif key == "legend_loc":
@@ -181,12 +192,16 @@ def clean_settings(settings: dict) -> dict:
     return cleaned
 
 
-def encode_project(spectra_files: dict, settings: dict) -> bytes:
+def encode_project(spectra_files: dict, settings: dict, provenance: dict | None = None) -> bytes:
+    """A project: the measurement files (with checksums) and the display settings. ``provenance`` (app and
+    library versions) is recorded for traceability; opening a project does not depend on it."""
     result = {
         "format": PROJECT_FORMAT, "version": PROJECT_VERSION,
         "saved_at": datetime.now(timezone.utc).isoformat(),
         "settings": clean_settings(settings), "spectra_files": {}, "checksums": {"spectra_files": {}},
     }
+    if provenance:
+        result["provenance"] = provenance
     total = 0
     for name, raw in spectra_files.items():
         if not isinstance(name, str) or not name or len(name) > 1024 or "\0" in name:
@@ -245,6 +260,7 @@ def decode_project(raw: bytes) -> dict:
 def project_fingerprint(raw: bytes) -> str:
     project = json.loads(raw)
     project.pop("saved_at", None)
+    project.pop("provenance", None)
     project["settings"] = dict(sorted(project.get("settings", {}).items()))
     return hashlib.sha256(json.dumps(project, ensure_ascii=False).encode()).hexdigest()
 

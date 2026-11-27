@@ -26,7 +26,7 @@ if active:
         "names": [item.name for item in active],
         "orders": list(orders), "visibles": list(visibles), "labels": list(labels), "colors": list(colors_sel),
         "line_styles": list(line_styles),
-        "curves": [(plain(labels[c["index"]]), colors_sel[c["index"]], float(c["baseline"]), float(np.min(c["y"])), float(np.max(c["y"])),
+        "curves": [(plain(labels[c["index"]]), colors_sel[c["index"]], float(c["baseline"]), float(np.nanmin(c["y"])), float(np.nanmax(c["y"])),
                     float(c["x"][0]), float(c["x"][-1]), len(c["x"]), (c["fit"] or {}).get("eg")) for c in curves],
         "skipped": list(skipped),
         "mpl_lines": [(l.get_label(), l.get_color(), l.get_linestyle(), np.asarray(l.get_xdata()).tolist(), np.asarray(l.get_ydata()).tolist())
@@ -45,6 +45,14 @@ if active:
         "png_header": png_bytes[:8], "png": png_export_bytes or png_bytes, "tiff_header": (tiff_bytes or b"")[:4], "svg": svg_bytes.decode("utf-8", "replace")[:200000],
         "indices": indices_table() if show_indices else None,
         "legend_layout": dict(legend_layout),
+        "qc_overall": qc_overall,
+        "qc": {g.name: (g.overall, {c.key: (c.status, c.value, c.location) for c in g.checks}) for g in qc_groups},
+        "qc_list": [(g.index, g.name, g.overall, {c.key: (c.status, c.value, c.location) for c in g.checks}) for g in qc_groups],
+        "curve_status": {int(k): v for k, v in curve_status.items()},
+        "qc_log": {g.name: [entry[1] for entry in g.log] for g in qc_groups},
+        "fits": [(plain(labels[c["index"]]), c["fit_attempt"], c["dependence"], c["bl"]) for c in curves],
+        "plotted_csv": plotted_csv().decode("utf-8-sig"),
+        "analysis": analysis_document(),
         "legend_box": ([float(v) for v in fig.axes[0].get_legend().get_window_extent().extents] + [float(fig.bbox.width), float(fig.bbox.height)] + [float(v) for v in fig.axes[0].get_window_extent().extents]) if fig.axes[0].get_legend() else None,
     }
 '''

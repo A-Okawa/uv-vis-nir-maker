@@ -21,8 +21,17 @@ Values are returned as stored (no smoothing, no unit conversion of the ordinate)
 are converted to nanometres when the header names another unit (eV, cm⁻¹, µm); the original
 unit is kept in the metadata. The ordinate kind (``T``, ``A``, ``R``, ``KM`` or ``unknown``) and
 whether it is in percent come from the header text where it says so, and from the values
-otherwise (this guess is recorded as ``y_mode_guessed``). Nothing is guessed about which
-column holds what beyond "first column = wavelength, the others = values".
+otherwise (this guess is recorded as ``y_mode_guessed``; ``y_mode_source`` says where the kind came
+from: 'header', 'header_letter' (a bare "A", "T" or "R", which may as well be a sample name, so it
+counts as a guess), 'input_default' or 'guessed'). Nothing is guessed about which column holds what
+beyond "first column = wavelength, the others = values".
+
+Read report (kept in the metadata, nothing is changed silently): ``n_rows_read``, the rows left out
+because a value is missing / not finite (``dropped_nonfinite``: line or row numbers where known) or
+because the wavelength is ≤ 0 (``dropped_nonpositive_x``), rows that are empty in both columns
+(``empty_rows``, e.g. the padding of shorter Cary columns), duplicated wavelengths (``duplicate_x``),
+the spacing (``step_min``/``step_median``/``step_max``, ``largest_gap``), non-numeric rows that split
+the data (``broken_rows``) and sheets that held no table (``skipped_sheets``).
 """
 
 from __future__ import annotations
@@ -87,12 +96,18 @@ def _text(data: bytes) -> str:
 
 
 _NUMBER_RE = re.compile(r"^[+\-−]?(?:\d+\.?\d*|\.\d+)(?:[eEdD][+\-]?\d+)?$")
+# Non-finite values as software writes them; read as NaN/Inf so that the row is reported as missing, not as a break.
+_NONFINITE = {"nan": math.nan, "+nan": math.nan, "-nan": math.nan, "inf": math.inf, "+inf": math.inf, "-inf": -math.inf,
+              "infinity": math.inf, "+infinity": math.inf, "-infinity": -math.inf,
+              "1.#inf": math.inf, "-1.#inf": -math.inf, "1.#ind": math.nan, "-1.#ind": math.nan, "1.#qnan": math.nan, "-1.#qnan": math.nan}
 _DECIMAL_COMMA_RE = re.compile(r"^[+\-−]?\d+,\d+(?:[eE][+\-]?\d+)?$")
 
 
 def _number(value: str) -> float:
     """A number as the instruments write them: 1.5, 1,5 (decimal comma), 1.5E+2, 1.5D+2, −1.5."""
     token = value.strip().strip('"').strip("'").replace("−", "-")
+    if token.lower() in _NONFINITE:
+        return _NONFINITE[token.lower()]
     if _DECIMAL_COMMA_RE.match(token):
         token = token.replace(",", ".")
     if not _NUMBER_RE.match(token):
@@ -118,6 +133,24 @@ def _x_unit_from_text(text: str) -> str | None:
         if re.search(pattern, lowered):
             return unit
     return None
+
+
+def is_bare_letter(text: str) -> bool:
+    """A header that is only 'A', 'T' or 'R' (no %, no unit): it may name the quantity or be a sample's name."""
+    return re.fullmatch(r"[atr]", _unquote(str(text or "")).lower()) is not None
+
+
+def _named_mode(text: str, default_y_mode) -> tuple[dict, bool]:
+    """Metadata naming the ordinate from a header, and whether a header (not the default) named it."""
+    named = y_mode_from_text(text)
+    if named:
+        meta = {"y_mode": named[0], "y_percent": named[1], "y_mode_source": "header"}
+        if is_bare_letter(text):
+            meta.update(y_mode_source="header_letter", y_mode_guessed=True)
+        return meta, True
+    if default_y_mode:
+        return {"y_mode": default_y_mode[0], "y_percent": default_y_mode[1], "y_mode_source": "input_default"}, False
+    return {}, False
 
 
 def y_mode_from_text(text: str) -> tuple[str, bool] | None:
@@ -171,12 +204,24 @@ def to_nm(x: np.ndarray, unit: str) -> np.ndarray:
     raise UvVisParseError(f"Unknown wavelength unit '{unit}'.")
 
 
-def _spectrum(filename: str, name: str, x, y, metadata: dict, index: int = 1) -> Spectrum:
+_MAX_LISTED = 200
+
+
+def _spectrum(filename: str, name: str, x, y, metadata: dict, index: int = 1, lines=None) -> Spectrum:
+    """A spectrum from parallel x/y columns, with the read report. ``lines`` are the rows' line (or sheet row)
+    numbers, used to point at rows that were left out."""
     x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
     if x.ndim != 1 or y.ndim != 1 or len(x) != len(y):
         raise UvVisParseError("A spectrum has mismatched wavelength/value columns.")
-    keep = np.isfinite(x) & np.isfinite(y)
-    x, y = x[keep], y[keep]
+    lines = np.asarray(lines if lines is not None else np.zeros(len(x)), dtype=int)
+    known_lines = bool(lines.any())
+    empty = ~np.isfinite(x) & ~np.isfinite(y)                 # padding (both cells empty): not a data row
+    nonfinite = ~(np.isfinite(x) & np.isfinite(y)) & ~empty
+    keep = ~empty & ~nonfinite
+    report = {"n_rows_read": int((~empty).sum()), "empty_rows": int(empty.sum()),
+              "dropped_nonfinite_count": int(nonfinite.sum()),
+              "dropped_nonfinite": [int(v) for v in lines[nonfinite][:_MAX_LISTED]] if known_lines else []}
+    x, y, lines = x[keep], y[keep], lines[keep]
     if len(x) < 2:
         raise UvVisParseError(f"'{name}' has fewer than two finite points.")
     if len(x) > _MAX_POINTS:
@@ -184,20 +229,33 @@ def _spectrum(filename: str, name: str, x, y, metadata: dict, index: int = 1) ->
     unit = metadata.get("x_unit", "nm")
     x_nm = to_nm(x, unit)
     keep = np.isfinite(x_nm) & (x_nm > 0)
+    report["dropped_nonpositive_x_count"] = int((~keep).sum())
+    report["dropped_nonpositive_x"] = [int(v) for v in lines[~keep][:_MAX_LISTED]] if known_lines else []
     x_nm, y = x_nm[keep], y[keep]
     if len(x_nm) < 2:
         raise UvVisParseError(f"'{name}' has no positive wavelengths after the unit conversion.")
     order = np.argsort(x_nm, kind="stable")
+    xs = x_nm[order]
+    unique, counts = np.unique(xs, return_counts=True)
+    report["duplicate_x"] = [float(v) for v in unique[counts > 1][:_MAX_LISTED]]
+    report["duplicate_x_extra"] = int((counts - 1).sum())
+    steps = np.diff(unique)
+    if len(steps):
+        report.update(step_min=float(steps.min()), step_max=float(steps.max()), step_median=float(np.median(steps)))
+        k = int(np.argmax(steps))
+        report["largest_gap"] = f"{unique[k]:g}–{unique[k + 1]:g} nm"
+    report["n_points"] = int(len(xs))
     meta = {"source_file": Path(filename).name, "index": index, "x_unit": unit, "y_mode": "unknown",
-            "y_percent": False, "y_unit": "", "y_mode_guessed": False, "x_descending": bool(len(x) > 1 and x[0] > x[-1]),
-            **metadata}
+            "y_percent": False, "y_unit": "", "y_mode_guessed": False, "y_mode_source": "header",
+            "x_descending": bool(len(x) > 1 and x[0] > x[-1]), **report, **metadata}
     if meta.get("y_mode") in (None, "unknown"):
         mode, percent = guess_y_mode(y)
-        meta.update(y_mode=mode, y_percent=percent, y_mode_guessed=True)
+        meta.update(y_mode=mode, y_percent=percent, y_mode_guessed=True, y_mode_source="guessed")
     elif meta["y_mode"] in ("T", "R") and not meta.get("y_percent") and len(y) and float(np.nanmax(y)) > 1.5:
         # "TRANSMITTANCE" / "T" without a % sign, but values far above 1: they are percent.
         meta["y_percent"] = True
-    return Spectrum(name, x_nm[order], y[order], meta)
+        meta["y_percent_from_values"] = True
+    return Spectrum(name, xs, y[order], meta)
 
 
 def _stem(filename: str) -> str:
@@ -218,6 +276,7 @@ def looks_like_jasco(text: str) -> bool:
 def _read_jasco(text: str, filename: str) -> list[Spectrum]:
     header: dict[str, str] = {}
     rows: list[list[float]] = []
+    row_lines: list[int] = []
     extended: dict[str, dict[str, str]] = {}
     section = None
     stage = "header"
@@ -253,6 +312,7 @@ def _read_jasco(text: str, filename: str) -> list[Spectrum]:
             elif len(vals) != width:
                 raise UvVisParseError(f"Line {lineno}: JASCO data rows have different numbers of columns.")
             rows.append(vals)
+            row_lines.append(lineno)
             continue
         # extended information: [Section] then "Key<tab>Value"
         stripped = line.strip()
@@ -282,14 +342,12 @@ def _read_jasco(text: str, filename: str) -> list[Spectrum]:
     for j in range(n_y):
         unit_key = "YUNITS" if j == 0 else f"Y{j + 1}UNITS"
         y_unit = header.get(unit_key, "")
-        named = y_mode_from_text(y_unit)
         meta = {"format": "JASCO text/CSV", "x_unit": x_unit, "y_unit": y_unit, "title": header.get("TITLE", ""),
                 "instrument": header.get("SPECTROMETER/DATA SYSTEM", ""), "date": header.get("DATE", ""),
                 "time": header.get("TIME", ""), "vendor_header": dict(header), "conditions": conditions}
-        if named:
-            meta.update(y_mode=named[0], y_percent=named[1])
+        meta.update(_named_mode(y_unit, None)[0])
         name = _stem(filename) if n_y == 1 else f"{_stem(filename)} [{y_unit or f'Y{j + 1}'}]"
-        spectra.append(_spectrum(filename, name, arr[:, 0], arr[:, j + 1], meta, j + 1))
+        spectra.append(_spectrum(filename, name, arr[:, 0], arr[:, j + 1], meta, j + 1, row_lines))
     return spectra
 
 
@@ -412,12 +470,10 @@ def _read_jcamp_block(lines: list[str], filename: str, index: int) -> Spectrum |
             pass
     x_unit = _x_unit_from_text(header.get("XUNITS", "")) or "nm"
     y_unit = header.get("YUNITS", "")
-    named = y_mode_from_text(y_unit)
     meta = {"format": "JCAMP-DX", "x_unit": x_unit, "y_unit": y_unit, "title": header.get("TITLE", ""),
             "instrument": header.get("SPECTROMETER/DATASYSTEM", header.get("SPECTROMETERDATASYSTEM", "")),
             "date": header.get("DATE", ""), "vendor_header": dict(header)}
-    if named:
-        meta.update(y_mode=named[0], y_percent=named[1])
+    meta.update(_named_mode(y_unit, None)[0])
     title = header.get("TITLE", "")
     name = _stem(filename) if index == 1 and not title else (title or f"{_stem(filename)} [{index}]")
     return _spectrum(filename, name, xs, ys, meta, index)
@@ -494,7 +550,9 @@ def _split(line: str, delimiter: str) -> list[str]:
 
 
 def _row_values(fields: list[str]) -> list[float] | None:
-    """Numbers of a data row (NaN for empty fields), or None if any filled field is not a number."""
+    """Numbers of a data row (NaN for empty fields), or None if any filled field is not a number.
+
+    A row needs two numbers, or a wavelength followed by empty cells (a missing value, reported later)."""
     values = []
     filled = 0
     for f in fields:
@@ -507,7 +565,9 @@ def _row_values(fields: list[str]) -> list[float] | None:
             filled += 1
         except ValueError:
             return None
-    return values if filled >= 2 else None
+    if filled >= 2 or (filled == 1 and len(values) >= 2 and math.isfinite(values[0])):
+        return values
+    return None
 
 
 def _read_table_rows(rows: list[list[str]], filename: str, sheet: str | None = None,
@@ -515,6 +575,7 @@ def _read_table_rows(rows: list[list[str]], filename: str, sheet: str | None = N
     """Spectra from a table (rows of fields): blocks of numeric rows, each with an optional header row above."""
     spectra: list[Spectrum] = []
     i, n = 0, len(rows)
+    pending_break: list[tuple[int, str]] = []
     while i < n:
         values = _row_values(rows[i]) if rows[i] else None
         if values is None:
@@ -529,7 +590,14 @@ def _read_table_rows(rows: list[list[str]], filename: str, sheet: str | None = N
                 break
             block.append(vals)
             i += 1
+        # A row that starts with a number but is not all numbers (or has a different width) inside the data
+        # ends the block: record it so the split is reported, not hidden.
+        broken: list[tuple[int, str]] = []
+        if i < n and rows[i] and _is_number(_unquote(rows[i][0])) and _row_values(rows[i]) is None or (
+                i < n and rows[i] and len(rows[i]) != width and _row_values(rows[i]) is not None):
+            broken = [(i + 1, " ".join(_unquote(f) for f in rows[i])[:60])]
         if len(block) < 2:
+            pending_break = broken or pending_break
             continue
         # The header row: the nearest non-numeric row above with the same number of (non-empty) fields.
         header = None
@@ -551,7 +619,13 @@ def _read_table_rows(rows: list[list[str]], filename: str, sheet: str | None = N
                 looked += 1
             j -= 1
         arr = np.asarray(block, dtype=float)
-        spectra.extend(_table_block_spectra(arr, header, title, filename, sheet, len(spectra), default_x_unit, default_y_mode))
+        found = _table_block_spectra(arr, header, title, filename, sheet, len(spectra), default_x_unit, default_y_mode,
+                                     list(range(start + 1, start + 1 + len(block))))
+        for spectrum in found:
+            if broken or pending_break:
+                spectrum.metadata["broken_rows"] = pending_break + broken
+        pending_break = broken
+        spectra.extend(found)
         if len(spectra) > _MAX_SPECTRA:
             raise UvVisParseError("The file contains too many spectra.")
     if not spectra:
@@ -567,7 +641,7 @@ def _paired_layout(header: list[str] | None, width: int) -> bool:
     return all(_x_unit_from_text(name) is not None for name in x_names) and _x_unit_from_text(header[1]) is None
 
 
-def _table_block_spectra(arr, header, title, filename, sheet, offset, default_x_unit, default_y_mode) -> list[Spectrum]:
+def _table_block_spectra(arr, header, title, filename, sheet, offset, default_x_unit, default_y_mode, lines=None) -> list[Spectrum]:
     width = arr.shape[1]
     base = _stem(filename) if sheet is None else f"{_stem(filename)} [{sheet}]"
     spectra = []
@@ -575,25 +649,21 @@ def _table_block_spectra(arr, header, title, filename, sheet, offset, default_x_
         for pair in range(width // 2):
             xcol, ycol = 2 * pair, 2 * pair + 1
             x_unit = _x_unit_from_text(header[xcol]) or default_x_unit
-            named = y_mode_from_text(header[ycol]) or default_y_mode
             sample = title[xcol] if title and xcol < len(title) and title[xcol] else f"{pair + 1}"
             meta = {"format": "paired-column table (Cary)", "x_unit": x_unit, "y_unit": header[ycol], "column_name": header[ycol]}
-            if named:
-                meta.update(y_mode=named[0], y_percent=named[1])
+            meta.update(_named_mode(header[ycol], default_y_mode)[0])
             spectra.append(_spectrum(filename, f"{base} [{sample}]" if width > 2 else base,
-                                     arr[:, xcol], arr[:, ycol], meta, offset + len(spectra) + 1))
+                                     arr[:, xcol], arr[:, ycol], meta, offset + len(spectra) + 1, lines))
         return spectra
     x_name = header[0] if header else ""
     x_unit = _x_unit_from_text(x_name) or default_x_unit
     single = width == 2
     for col in range(1, width):
         y_name = header[col] if header else ""
-        named = y_mode_from_text(y_name) or default_y_mode
         meta = {"format": "table", "x_unit": x_unit, "y_unit": y_name, "column_name": y_name}
         if title:
             meta["title"] = " ".join(t for t in title if t)
-        if named:
-            meta.update(y_mode=named[0], y_percent=named[1])
+        meta.update(_named_mode(y_name, default_y_mode)[0])
         if single:
             if title and len([t for t in title if t]) == 1 and re.search(r"\.spc|rawdata|smooth", " ".join(title), re.I):
                 name = re.sub(r"\s*-\s*(?:RawData|SmoothedData|Data)\s*$", "", [t for t in title if t][0].replace(".spc", ""), flags=re.I)
@@ -602,7 +672,7 @@ def _table_block_spectra(arr, header, title, filename, sheet, offset, default_x_
                 name = base
         else:
             name = f"{base} [{y_name or f'Y{col}'}]"
-        spectra.append(_spectrum(filename, name, arr[:, 0], arr[:, col], meta, offset + len(spectra) + 1))
+        spectra.append(_spectrum(filename, name, arr[:, 0], arr[:, col], meta, offset + len(spectra) + 1, lines))
     return spectra
 
 
@@ -624,6 +694,7 @@ def _read_xlsx(data: bytes, filename: str, default_x_unit: str = "nm", default_y
     except Exception as exc:                                      # openpyxl raises many kinds
         raise UvVisParseError("The workbook could not be opened.") from exc
     per_sheet = []
+    skipped = []
     for sheet in book.sheetnames:
         rows = []
         for row in book[sheet].iter_rows(values_only=True):
@@ -634,6 +705,7 @@ def _read_xlsx(data: bytes, filename: str, default_x_unit: str = "nm", default_y
         try:
             per_sheet.append((sheet, _read_table_rows(rows, filename, sheet, default_x_unit, default_y_mode)))
         except UvVisParseError:
+            skipped.append(sheet)
             continue
     book.close()
     if not per_sheet:
@@ -645,6 +717,7 @@ def _read_xlsx(data: bytes, filename: str, default_x_unit: str = "nm", default_y
                 spectrum.name = spectrum.name.replace(f" [{sheet}]", "", 1)
             spectrum.metadata["sheet"] = sheet
             spectrum.metadata["index"] = len(spectra) + 1
+            spectrum.metadata["skipped_sheets"] = list(skipped)
             spectra.append(spectrum)
     return spectra
 

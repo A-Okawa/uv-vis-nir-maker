@@ -11,7 +11,7 @@ import zipfile
 
 
 BUNDLE_FILES = (
-    "app.py", "requirements.txt", "uvvis_io.py", "uvvis_processing.py", "project_io.py", "figure_style.py",
+    "app.py", "requirements.txt", "uvvis_io.py", "uvvis_processing.py", "uvvis_qc.py", "project_io.py", "figure_style.py",
     "plot_extras.py", "style_templates.py", "palettes.py", "rich_text.py", "colors.csv",
     "data/astm_g173_global_tilt.csv", "data/cie1931_ybar.csv",
     "fonts/LiberationSans-Regular.ttf", "fonts/LiberationSans-Bold.ttf",
