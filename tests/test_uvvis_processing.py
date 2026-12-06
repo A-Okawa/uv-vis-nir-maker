@@ -10,6 +10,7 @@ import numpy as np
 APP_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP_DIR))
 import uvvis_processing as P
+import uvvis_qc as QC
 
 
 class ConversionTests(unittest.TestCase):
@@ -150,6 +151,42 @@ class WeightingTests(unittest.TestCase):
         self.assertAlmostEqual(value, 50.0)
         self.assertAlmostEqual(coverage, (799 - 300) / 2200)
         self.assertTrue(math.isnan(P.weighted_average(x[:2], [1.0, 2.0], "photopic", 380.0, 780.0)[0]))
+
+
+    def test_plain_average_over_a_chosen_range(self):
+        # Synthetic: R rises linearly 20 % → 80 % from 400 to 700 nm; the plain mean is 50 % by construction.
+        x = np.arange(300.0, 801.0, 1.0)
+        r = np.clip(20.0 + (x - 400.0) * 0.2, 20.0, 80.0)
+        result = P.optical_indices(x, r, "R", True, {"avg": ("none", 400.0, 700.0)})
+        self.assertEqual(result["labels"]["avg"], "400–700")
+        self.assertAlmostEqual(result["values"]["avg"], 0.5, places=12)
+        self.assertEqual((result["coverage"]["avg"], result["covered"]["avg"]), (1.0, (400.0, 700.0)))
+        self.assertEqual(list(result["values"])[:5], list(P.WEIGHTED_BANDS), "the fixed bands stay first and unchanged")
+        # Uneven spacing: dense points at the low end do not pull the average down (it is an integral, not a point mean).
+        xs = np.r_[np.arange(400.0, 450.0, 0.5), np.arange(450.0, 701.0, 10.0)]
+        rs = 20.0 + (xs - 400.0) * 0.2
+        self.assertAlmostEqual(P.optical_indices(xs, rs, "R", True, {"avg": ("none", 400.0, 700.0)})["values"]["avg"], 0.5, places=9)
+        self.assertLess(float(np.mean(rs)) / 100, 0.45, "a plain mean of the points would be biased here")
+
+    def test_weighted_partial_and_reversed_ranges(self):
+        x = np.arange(300.0, 801.0, 1.0)
+        flat = P.optical_indices(x, np.full_like(x, 30.0), "R", True,
+                                 {"a": ("photopic", 400.0, 700.0), "b": ("am15g", 400.0, 700.0)})
+        self.assertAlmostEqual(flat["values"]["a"], 0.3, places=9)
+        self.assertAlmostEqual(flat["values"]["b"], 0.3, places=9)
+        self.assertEqual((flat["labels"]["a"], flat["labels"]["b"]), ("400–700 ȳ", "400–700 AM1.5G"))
+        partial = P.optical_indices(x[x >= 500], np.full(int((x >= 500).sum()), 30.0), "R", True, {"avg": ("none", 400.0, 700.0)})
+        self.assertAlmostEqual(partial["coverage"]["avg"], 200 / 300)
+        self.assertEqual(partial["covered"]["avg"], (500.0, 700.0), "the covered part is reported, not hidden")
+        reversed_range = P.optical_indices(x, np.full_like(x, 30.0), "R", True, {"avg": ("none", 700.0, 400.0)})
+        self.assertTrue(math.isnan(reversed_range["values"]["avg"]), "ends the wrong way round give no value")
+        with self.assertRaises(ValueError):
+            P.weighted_average_detail(x, np.full_like(x, 0.3), "cie", 400.0, 700.0)
+        over = P.optical_indices(x, np.where(x < 450, 105.0, 50.0), "R", True, {"avg": ("none", 400.0, 700.0)})
+        self.assertEqual(over["out_of_range"]["avg"], 50, "points above 100 % between 400 and 449 nm are counted")
+        checks = {c.key: c for c in QC.index_checks(partial)}
+        self.assertEqual(checks["index_avg"].status, QC.CAUTION)
+        self.assertIn("R_400–700", checks["index_avg"].item[1])
 
 
 if __name__ == "__main__":

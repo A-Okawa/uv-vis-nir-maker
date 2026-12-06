@@ -14,6 +14,10 @@ import harness
 from palettes import contrast_ratio, palette_sequence
 from project_io import decode_project
 from style_templates import TEMPLATE_KEYS, decode_style_template, encode_style_template
+import uvvis_io
+import uvvis_processing as P
+
+DATA = Path(__file__).resolve().parent / "data"
 
 THREE = ("jasco_v770_pct_T.txt", "hitachi_like.txt", "workbook_two_sheets.xlsx")
 EV_NM = 1239.841984
@@ -244,6 +248,32 @@ class IndexTests(unittest.TestCase):
         cary = rows[3]
         self.assertEqual(cary["量"], "R")
         self.assertIn("R_nir (%)", cary)
+
+
+    def test_chosen_range_average_of_reflectance(self):
+        at = harness.run_app(harness.data_files("cary_pairs.csv"), {"show_indices": True, "indices_decimals": 2})
+        r = harness.report(at)
+        red = r["indices"][0]
+        self.assertEqual(red["量"], "R")
+        spectrum = uvvis_io.read_spectra((DATA / "cary_pairs.csv").read_bytes(), "cary_pairs.csv")[0]
+        expected = P.weighted_average_detail(spectrum.x, np.asarray(spectrum.y) / 100, "none", 400.0, 700.0)["value"]
+        self.assertEqual(red["R_400–700 (%)"], f"{100 * expected:.2f}", "on by default, 400–700 nm, plain average")
+        self.assertEqual(r["qc_list"][0][3]["index_avg"][0], "PASS")
+        document = r["analysis"]["indices"][0]
+        self.assertEqual(document["bands"]["avg"], {"weight": "none", "low_nm": 400.0, "high_nm": 700.0})
+        self.assertEqual(r["session"]["settings"]["avg_low"], 400.0)
+
+        weighted = harness.report(harness.run_app(harness.data_files("cary_pairs.csv"),
+                                                  {"show_indices": True, "avg_weight": "photopic", "avg_low": 380.0, "avg_high": 780.0}))
+        row = weighted["indices"][0]
+        self.assertEqual(row["R_380–780 ȳ (%)"], row["R_lum (%)"], "ȳ over 380–780 nm is R_lum")
+
+        wrong = harness.report(harness.run_app(harness.data_files("cary_pairs.csv"), {"show_indices": True, "avg_low": 700.0, "avg_high": 400.0}))
+        self.assertEqual(wrong["indices"][0]["R_700–400 (%)"], "—", "no value for a reversed range")
+        self.assertEqual(wrong["qc_list"][0][3]["index_avg"][0], "NOT EVALUATED")
+
+        off = harness.report(harness.run_app(harness.data_files("cary_pairs.csv"), {"show_indices": True, "avg_on": False}))
+        self.assertFalse(any(key.startswith("R_400") for key in off["indices"][0]))
 
 
 class ProjectTests(unittest.TestCase):

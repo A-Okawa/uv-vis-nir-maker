@@ -24,7 +24,7 @@ from project_io import (
 from uvvis_io import read_spectra, UvVisParseError, SUPPORTED_EXTENSIONS, condition_summary
 from uvvis_processing import (
     EV_NM, X_UNIT_LABELS, X_UNIT_TEXT, Y_MODE_LABELS, TAUC_LABELS, x_from_nm, range_in_unit, convert_y,
-    tauc_transform, smooth, detect_peaks, optical_indices, WEIGHTED_BANDS,
+    tauc_transform, smooth, detect_peaks, optical_indices, WEIGHTED_BANDS, AVERAGE_WEIGHTS,
     invalid_for_conversion, normalization_affine, line_fit, range_dependence, baseline_intersection,
 )
 import uvvis_qc as QC
@@ -1077,7 +1077,7 @@ with st.sidebar.expander(ui("拡大図", "Zoom inset")):
     annotation_font_size = st.slider(ui("注記の文字サイズ", "Annotation font size"), 4, 20, _widget_default("annotation_font_size", 7), key="annotation_font_size")
 
 # ----- optical indices
-with st.sidebar.expander(ui("光学指標（T_lum・T_sol・T_nir）", "Optical indices (T_lum, T_sol, T_nir)")):
+with st.sidebar.expander(ui("光学指標（T_lum・T_sol・範囲の平均）", "Optical indices (T_lum, T_sol, range average)")):
     show_indices = st.checkbox(ui("図の下に表を出す", "Show the table under the figure"), value=_widget_default("show_indices", False, checkbox=True), key="show_indices")
     indices_decimals = st.number_input(ui("小数桁", "Decimals"), 0, 3, value=_widget_default("indices_decimals", 1, number=True), key="indices_decimals")
     st.caption(ui("T_lum：CIE 1931 の視感度 ȳ(λ) で重み付けした 380〜780 nm の平均。T_sol・T_vis・T_nir・T_uv：AM1.5G（ASTM G173-03）で重み付けした 300〜2500・380〜780・780〜2500・300〜380 nm の平均。"
@@ -1086,6 +1086,25 @@ with st.sidebar.expander(ui("光学指標（T_lum・T_sol・T_nir）", "Optical 
                   "Reflectance data give the same averages of R (the NIR solar reflectance of pigments). Computed before normalisation and offsets."))
     st.caption(ui("ISO 9050 / JIS R 3106 の値ではありません（光源の重みなし、日射は AM1.5G）。",
                   "Not ISO 9050 / JIS R 3106 values (no illuminant weighting; solar = AM1.5G)."))
+    avg_on = st.checkbox(ui("指定した範囲の平均も出す", "Also average over a chosen range"), value=_widget_default("avg_on", True, checkbox=True), key="avg_on")
+    if avg_on:
+        _av1, _av2 = st.columns(2)
+        avg_low = _av1.number_input(ui("下限 (nm)", "From (nm)"), min_value=100.0, max_value=25000.0, value=_widget_default("avg_low", 400.0, number=True), step=10.0, format="%g", key="avg_low")
+        avg_high = _av2.number_input(ui("上限 (nm)", "To (nm)"), min_value=100.0, max_value=25000.0, value=_widget_default("avg_high", 700.0, number=True), step=10.0, format="%g", key="avg_high")
+        _widget_default("avg_weight", "none")
+        avg_weight = st.selectbox(ui("重み", "Weighting"), list(AVERAGE_WEIGHTS), key="avg_weight",
+            format_func=lambda w: {"none": ui("なし（単純平均）", "None (plain average)"), "photopic": ui("視感度 ȳ(λ)", "Photopic ȳ(λ)"),
+                                   "am15g": ui("太陽光 AM1.5G", "Solar AM1.5G")}[w])
+        st.caption(ui("1 nm 刻みに線形補間した値を範囲で積分し、範囲の幅（重みありなら重みの積分）で割ります。測定点の間隔が不均一でも、各波長を同じ重みで数えます。",
+                      "The spectrum, interpolated linearly onto a 1 nm grid, is integrated over the range and divided by its width (or by the integral of the weight). "
+                      "Every wavelength counts the same even where the points are unevenly spaced."))
+        if avg_low >= avg_high:
+            st.warning(ui("下限が上限以上です。平均は計算しません。", "The lower end is not below the upper end; no average is computed."))
+    else:
+        avg_low, avg_high, avg_weight = (float(st.session_state.get("avg_low", 400.0)), float(st.session_state.get("avg_high", 700.0)),
+                                         st.session_state.get("avg_weight", "none"))
+# A chosen range with the ends the wrong way round gives no value (NOT EVALUATED), never a swapped range.
+index_extra_bands = {"avg": (avg_weight, float(avg_low), float(avg_high))} if avg_on else {}
 
 # ----- QC thresholds (provisional: no established values; the person can change them)
 with st.sidebar.expander(ui("QC の判定基準（暫定）", "QC criteria (provisional)")):
@@ -1557,7 +1576,7 @@ if active:
                                                missing_in_range=int((curve["invalid"] & in_fit).sum()), transition=tauc_transition,
                                                baseline=curve["bl"], baseline_chosen=bool(st.session_state.get("tauc_baseline_set")))
             if show_indices and curve["mode"] in ("T", "A", "R", "KM"):
-                group.checks += QC.index_checks(optical_indices(spectrum.x, spectrum.y, curve["mode"], curve["percent"]))
+                group.checks += QC.index_checks(optical_indices(spectrum.x, spectrum.y, curve["mode"], curve["percent"], index_extra_bands))
             group.log = processing_log(curve, spectrum)
             groups.append(group)
         return groups
@@ -1587,6 +1606,19 @@ if active:
         header = f"# UV-Vis-NIR Maker {APP_VERSION}; QC overall: {qc_overall}; y: {plain(y_title)}; normalisation: {normalize_mode}\n"
         return (header + pd.DataFrame(rows).to_csv(index=False)).encode("utf-8-sig")
 
+    def index_document() -> list:
+        out = []
+        for i in sort_idx:
+            if not visibles[i]:
+                continue
+            spectrum = active[i].spectrum
+            mode, percent = spectrum_mode(i, spectrum)
+            if mode in ("T", "A", "R", "KM"):
+                out.append({"spectrum": plain(labels[i]),
+                            "method": "∫w(λ)y(λ)dλ / ∫w(λ)dλ on a 1 nm grid (linear interpolation), values before normalisation and offsets",
+                            **optical_indices(spectrum.x, spectrum.y, mode, percent, index_extra_bands)})
+        return out
+
     def analysis_document() -> dict:
         """Conditions, inputs (with checksums), per-spectrum processing, fits and QC, for traceability."""
         fits = []
@@ -1601,7 +1633,7 @@ if active:
                            "inputs": [{"file": name, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
                                       for name, raw in st.session_state.get("_spectra_bytes", {}).items()],
                            "settings": settings, "qc_thresholds": qc_thresholds, "qc_overall": qc_overall,
-                           "spectra": QC.as_document(qc_groups), "fits": fits,
+                           "spectra": QC.as_document(qc_groups), "fits": fits, "indices": index_document() if show_indices else [],
                            "random_seed": "not used (no random numbers in the analysis)"})
 
     def legend_order(curves):
@@ -1893,13 +1925,13 @@ if active:
             mode, percent = spectrum_mode(i, spectrum)
             if mode not in ("T", "A", "R", "KM"):
                 continue
-            result = optical_indices(spectrum.x, spectrum.y, mode, percent)
+            result = optical_indices(spectrum.x, spectrum.y, mode, percent, index_extra_bands)
             quantity = result["quantity"]
             row = {ui("スペクトル", "Spectrum"): plain(labels[i]), ui("量", "Quantity"): quantity}
-            for name in WEIGHTED_BANDS:
+            for name in result["values"]:
                 value, coverage = result["values"][name], result["coverage"][name]
                 text = "—" if not np.isfinite(value) else f"{100 * value:.{int(indices_decimals)}f}" + ("" if coverage >= 0.98 else " *")
-                row[f"{quantity}_{name} (%)"] = text
+                row[f"{quantity}_{result['labels'][name]} (%)"] = text
             rows.append(row)
             details.append((plain(labels[i]), result))
         return rows
@@ -1910,12 +1942,14 @@ if active:
         for name, result in details:
             q = result["quantity"]
             row = {"spectrum": name, "quantity": q}
-            for band in WEIGHTED_BANDS:
-                value, covered = result["values"][band], result["covered"][band]
-                row[f"{q}_{band} (%)"] = "" if not np.isfinite(value) else f"{100 * value:.6g}"
-                row[f"{q}_{band} covered (nm)"] = "" if not covered else f"{covered[0]:g}-{covered[1]:g}"
-                row[f"{q}_{band} coverage"] = f"{result['coverage'][band]:.3f}"
-                row[f"{q}_{band} points outside 0-100 %"] = result["out_of_range"][band]
+            for band in result["values"]:
+                value, covered, text = result["values"][band], result["covered"][band], result["labels"][band]
+                row[f"{q}_{text} (%)"] = "" if not np.isfinite(value) else f"{100 * value:.6g}"
+                row[f"{q}_{text} covered (nm)"] = "" if not covered else f"{covered[0]:g}-{covered[1]:g}"
+                row[f"{q}_{text} coverage"] = f"{result['coverage'][band]:.3f}"
+                row[f"{q}_{text} points outside 0-100 %"] = result["out_of_range"][band]
+                if band not in WEIGHTED_BANDS:
+                    row[f"{q}_{text} weighting"] = result["bands"][band]["weight"]
             out.append(row)
         return out
 
@@ -2003,17 +2037,19 @@ if active:
                 _frame = pd.DataFrame(indices_detail_rows())
                 st.markdown(markdown_table(_rows))
                 st.caption(ui("T_lum = ∫ȳ(λ)T(λ)dλ / ∫ȳ(λ)dλ（380〜780 nm）、T_sol = ∫φ(λ)T(λ)dλ / ∫φ(λ)dλ（AM1.5G、300〜2500 nm）。* はデータがその帯域の一部しか覆っていない値（覆う部分だけの平均）です。"
-                              "ISO 9050 / JIS R 3106 の値ではありません。",
+                              "ISO 9050 / JIS R 3106 の値ではありません。"
+                              + (f"{avg_low:g}–{avg_high:g} は指定範囲の平均（" + {"none": "重みなし：∫R(λ)dλ / 幅", "photopic": "ȳ(λ) で重み付け", "am15g": "AM1.5G で重み付け"}[avg_weight] + "）。" if avg_on else ""),
                               "T_lum = ∫ȳ(λ)T(λ)dλ / ∫ȳ(λ)dλ (380–780 nm), T_sol = ∫φ(λ)T(λ)dλ / ∫φ(λ)dλ (AM1.5G, 300–2500 nm). * marks a band the data covers only in part (average over the covered part). "
-                              "Not ISO 9050 / JIS R 3106 values."))
+                              "Not ISO 9050 / JIS R 3106 values."
+                              + (f" {avg_low:g}–{avg_high:g}: average over the chosen range (" + {"none": "unweighted: ∫R(λ)dλ / width", "photopic": "weighted by ȳ(λ)", "am15g": "weighted by AM1.5G"}[avg_weight] + ")." if avg_on else "")))
                 _notes = []
                 for _name, _result in details:
-                    for _band in WEIGHTED_BANDS:
+                    for _band in _result["values"]:
                         _cov, _out = _result["covered"][_band], _result["out_of_range"][_band]
                         if _cov and (_result["coverage"][_band] < 0.98 or _out):
-                            _q = _result["quantity"]
-                            _notes.append(ui(f"{_name}: {_q}_{_band} は {_cov[0]:g}–{_cov[1]:g} nm の平均" + (f"、0〜100 % 外の点 {_out} 点を含む" if _out else ""),
-                                             f"{_name}: {_q}_{_band} averages {_cov[0]:g}–{_cov[1]:g} nm" + (f", including {_out} points outside 0–100 %" if _out else "")))
+                            _q, _bl = _result["quantity"], _result["labels"][_band]
+                            _notes.append(ui(f"{_name}: {_q}_{_bl} は {_cov[0]:g}–{_cov[1]:g} nm の平均" + (f"、0〜100 % 外の点 {_out} 点を含む" if _out else ""),
+                                             f"{_name}: {_q}_{_bl} averages {_cov[0]:g}–{_cov[1]:g} nm" + (f", including {_out} points outside 0–100 %" if _out else "")))
                 if _notes:
                     st.caption(" / ".join(_notes))
                 st.download_button(ui("📥 指標を CSV で保存", "📥 Save the indices as CSV"), _frame.to_csv(index=False).encode("utf-8-sig"),

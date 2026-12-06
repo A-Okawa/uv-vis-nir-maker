@@ -466,7 +466,8 @@ def weighted_average(x_nm, y, weight: str, low: float, high: float) -> tuple[flo
 def weighted_average_detail(x_nm, y, weight: str, low: float, high: float) -> dict:
     """∫ w(λ) y(λ) dλ / ∫ w(λ) dλ over [low, high] on a 1 nm grid, and the fraction of that band the data covers.
 
-    ``weight`` is 'photopic' (CIE ȳ) or 'am15g' (ASTM G173 global tilt); the spectrum is interpolated onto
+    ``weight`` is 'photopic' (CIE ȳ), 'am15g' (ASTM G173 global tilt) or 'none' (every nm counts the same: the
+    plain average of the interpolated spectrum over the band); the spectrum is interpolated onto
     the grid, and where it does not reach, the band is truncated to the covered part (``coverage`` tells
     how much, 1.0 when the data covers the whole band). Returns {'value', 'coverage', 'covered' (low, high)
     or None, 'out_of_range' (measured points within the covered band outside 0–1), 'points' (measured
@@ -480,7 +481,14 @@ def weighted_average_detail(x_nm, y, weight: str, low: float, high: float) -> di
     x_nm, y = x_nm[finite], y[finite]
     if len(x_nm) < 2:
         return empty
-    wx, wy = photopic_table() if weight == "photopic" else am15g_table()
+    if weight == "none":
+        wx, wy = np.array([low, high], dtype=float), np.ones(2)
+    elif weight in ("photopic", "am15g"):
+        wx, wy = photopic_table() if weight == "photopic" else am15g_table()
+    else:
+        raise ValueError(f"Unknown weighting: {weight!r}")
+    if not (math.isfinite(low) and math.isfinite(high) and low < high):
+        return empty
     lo, hi = max(low, float(x_nm[0]), float(wx[0])), min(high, float(x_nm[-1]), float(wx[-1]))
     if hi - lo < 1.0:
         return empty
@@ -499,17 +507,31 @@ def weighted_average_detail(x_nm, y, weight: str, low: float, high: float) -> di
             "out_of_range": int(((y < 0) | (y > 1))[inside].sum())}
 
 
-def optical_indices(x_nm, y, mode: str, percent: bool) -> dict:
+AVERAGE_WEIGHTS = ("none", "photopic", "am15g")
+
+
+def band_label(low: float, high: float, weight: str) -> str:
+    """Column name of a chosen-range average: '400–700' (plain), '400–700 ȳ', '400–700 AM1.5G'."""
+    text = f"{low:g}–{high:g}"
+    return text + {"none": "", "photopic": " ȳ", "am15g": " AM1.5G"}[weight]
+
+
+def optical_indices(x_nm, y, mode: str, percent: bool, extra_bands: dict | None = None) -> dict:
     """T_lum, T_sol, T_vis, T_nir, T_uv (as fractions) and their band coverages; for reflectance data the same
-    averages of R. Returns {'quantity': 'T' or 'R', 'values': {name: value}, 'coverage': {name: fraction}}."""
+    averages of R. Returns {'quantity': 'T' or 'R', 'values': {name: value}, 'coverage': {name: fraction}, 'labels': {name: text}}.
+
+    ``extra_bands`` adds averages over chosen ranges, {name: (weight, low nm, high nm)}, after the fixed bands."""
     _check_mode(mode)
     if mode in ("T", "A"):
         fraction, quantity = transmittance_fraction(y, mode, percent), "T"
     else:
         fraction, quantity = reflectance_fraction(y, mode, percent), "R"
-    values, coverage, covered, out_of_range = {}, {}, {}, {}
-    for name, (weight, low, high) in WEIGHTED_BANDS.items():
+    values, coverage, covered, out_of_range, labels, bands = {}, {}, {}, {}, {}, {}
+    for name, (weight, low, high) in {**WEIGHTED_BANDS, **(extra_bands or {})}.items():
         detail = weighted_average_detail(x_nm, fraction, weight, low, high)
         values[name], coverage[name] = detail["value"], detail["coverage"]
         covered[name], out_of_range[name] = detail["covered"], detail["out_of_range"]
-    return {"quantity": quantity, "values": values, "coverage": coverage, "covered": covered, "out_of_range": out_of_range}
+        labels[name] = name if name in WEIGHTED_BANDS else band_label(low, high, weight)
+        bands[name] = {"weight": weight, "low_nm": low, "high_nm": high}
+    return {"quantity": quantity, "values": values, "coverage": coverage, "covered": covered, "out_of_range": out_of_range,
+            "labels": labels, "bands": bands}

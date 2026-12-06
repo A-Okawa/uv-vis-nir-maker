@@ -415,7 +415,7 @@ def index_checks(result: dict) -> list[Check]:
     q = result["quantity"]
     for name in result["values"]:
         value, coverage, covered = result["values"][name], result["coverage"][name], result["covered"][name]
-        label = f"{q}_{name}"
+        label = f"{q}_{result.get('labels', {}).get(name, name)}"
         if not math.isfinite(value):
             checks.append(Check(f"index_{name}", (f"{label} の帯域", f"{label} band"), NOT_EVALUATED, "—", ("帯域をデータが覆う", "the data cover the band"),
                                 ("データがこの帯域にありません", "no data in this band"), required=False))

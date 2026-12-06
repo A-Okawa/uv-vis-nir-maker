@@ -46,6 +46,7 @@ GLOBAL_KEYS = (
     "marks_text", "marks_style", "marks_color", "marks_label_mode", "marks_show_value", "marks_decimals", "marks_fontsize",
     "bands_color", "bands_alpha", "bands_label",
     "show_zoom", "zoom_range", "zoom_location", "annotation_font_size", "show_indices", "indices_decimals",
+    "avg_on", "avg_low", "avg_high", "avg_weight",
     # sample labels
     "show_side_labels", "label_side", "label_fontsize", "label_offset_x", "label_offset_y",
     # figure
@@ -58,14 +59,14 @@ GLOBAL_KEYS = (
 PATTERN_KEY = re.compile(r"(?:vis|ord|_val_lbl|sp_color|extra_offset|yoff|scale|ls|ymode)_\d+$")
 BOOL_KEYS = {"tauc_range_set", "tauc_baseline", "tauc_baseline_set", "y_percent", "tauc_fit", "show_eg", "stack", "show_legend", "yrange_auto", "show_yticks", "show_minor",
              "smooth_on", "show_peaks", "peak_label_rotate", "marks_show_value", "bands_label", "show_zoom",
-             "show_indices", "show_side_labels", "show_panel", "palette_reverse", "legend_fit"}
+             "show_indices", "avg_on", "show_side_labels", "show_panel", "palette_reverse", "legend_fit"}
 BOUNDS = {
     "global_offset": (0., 3.), "y_major_tick": (0., 1e6), "major_tick": (1e-3, 1e6), "minor_tick": (1e-4, 1e6),
     "norm_at": X_LIMITS,
     "smooth_window": (3, 101), "smooth_order": (1, 5),
     "peak_prom": (.005, .9), "peak_distance": (0., 10000.), "peak_decimals": (0, 3),
     "marks_decimals": (0, 3), "marks_fontsize": (4, 20), "bands_alpha": (0., 1.), "annotation_font_size": (4, 20),
-    "indices_decimals": (0, 3),
+    "indices_decimals": (0, 3), "avg_low": X_LIMITS, "avg_high": X_LIMITS,
     "label_fontsize": (4, 28), "label_offset_x": (-10000., 10000.), "label_offset_y": (-1., 2.),
     "fig_width": (25 / 25.4, 20.), "fig_height": (25 / 25.4, 20.),
     "font_size": (4, 28), "tick_font_size": (4, 28), "legend_font_size": (4, 28),
@@ -145,6 +146,8 @@ def clean_settings(settings: dict) -> dict:
             valid = value in NORMALIZE_MODES
         elif key == "legend_loc":
             valid = value in LEGEND_LOCATIONS
+        elif key == "avg_weight":
+            valid = value in ("none", "photopic", "am15g")
         elif key == "peak_kind":
             valid = value in ("max", "min")
         elif key == "label_side":
