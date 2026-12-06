@@ -53,6 +53,16 @@ if active:
         "fits": [(plain(labels[c["index"]]), c["fit_attempt"], c["dependence"], c["bl"]) for c in curves],
         "plotted_csv": plotted_csv().decode("utf-8-sig"),
         "analysis": analysis_document(),
+        "mpl_panels": [{"lines": [(l.get_label(), l.get_color(), np.asarray(l.get_ydata()).tolist()) for l in ax.get_lines()
+                                  if l.get_label() and not l.get_label().startswith("_")],
+                        "title": ax.get_title(), "ylim": list(ax.get_ylim()), "xlim": list(ax.get_xlim()),
+                        "xlabel": ax.get_xlabel(), "ylabel": ax.get_ylabel(),
+                        "legend": [t.get_text() for t in ax.get_legend().get_texts()] if ax.get_legend() else [],
+                        "ytick_labels_shown": any(t.get_visible() for t in ax.get_yticklabels()) and ax.yaxis.get_tick_params().get("labelleft", True),
+                        "box": [float(v) for v in ax.get_position().bounds], "insets": len(ax.child_axes), "texts": [t.get_text() for t in ax.texts]}
+                       for ax in fig_panels(fig)],
+        "preview_traces": [(t.name, t.line.color if t.mode == "lines" else None, t.xaxis or "x", t.showlegend, t.legendrank, t.mode) for t in pfig.data],
+        "preview_layout": pfig.layout.to_plotly_json(),
         "legend_box": ([float(v) for v in fig.axes[0].get_legend().get_window_extent().extents] + [float(fig.bbox.width), float(fig.bbox.height)] + [float(v) for v in fig.axes[0].get_window_extent().extents]) if fig.axes[0].get_legend() else None,
     }
 '''

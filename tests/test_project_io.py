@@ -40,6 +40,9 @@ SETTINGS = {
     "tauc_eg_method": "baseline", "qc_min_points": 10, "qc_fit_min_points": 12, "qc_eg_shift_caution": 0.03,
     "qc_eg_shift_warning": 0.08, "qc_curvature_pct": 2.5, "qc_extrapolation": 1.5, "qc_abs_max": 2.5,
     "avg_on": True, "avg_low": 400.0, "avg_high": 700.0, "avg_weight": "photopic",
+    "panel_columns": 3, "panel_title_1": "2 h", "panel_title_2": "24 h", "panel_title_3": "<i>t</i> = 48 h", "panel_title_4": "",
+    "palette_per_column": True, "palette_col_1": "blues", "palette_col_2": "yellows", "palette_col_3": "oranges", "palette_col_4": "greys",
+    "col_0": 2,
 }
 
 
@@ -64,7 +67,9 @@ class ProjectTests(unittest.TestCase):
                {"label_side": "上"}, {"lang_radio": "Deutsch"}, {"yrange": (1.0, 1.0)}, {"peak_kind": "both"},
                {"smooth_window": 5.5}, {"palette_group_hues": ["paper"]}, {"ymode_0": "X"}, {"tauc_eg_method": "midpoint"}, {"qc_abs_max": 0.0},
                {"qc_fit_min_points": 2}, {"tauc_baseline_range": (2.0, 2.0)}, {"tauc_range_set": "yes"}, {"palette_group_hues": []}, {"palette_group_size": 13}, {"legend_ncol": 0}, {"margin_left": 0.9, "margin_right": 0.5},
-               {"avg_weight": "cie"}, {"avg_low": 50.0}, {"avg_on": 1}]
+               {"avg_weight": "cie"}, {"avg_low": 50.0}, {"avg_on": 1},
+               {"panel_columns": 5}, {"panel_columns": 2.0}, {"col_0": 0}, {"col_0": 5}, {"col_0": "2"},
+               {"palette_col_1": "rainbow"}, {"panel_title_1": "x" * 501}, {"palette_per_column": "yes"}]
         for settings in bad:
             with self.subTest(settings=settings), self.assertRaises(ProjectError):
                 clean_settings({**SETTINGS, **settings})

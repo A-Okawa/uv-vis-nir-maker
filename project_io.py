@@ -47,6 +47,9 @@ GLOBAL_KEYS = (
     "bands_color", "bands_alpha", "bands_label",
     "show_zoom", "zoom_range", "zoom_location", "annotation_font_size", "show_indices", "indices_decimals",
     "avg_on", "avg_low", "avg_high", "avg_weight",
+    # columns of panels
+    "panel_columns", "panel_title_1", "panel_title_2", "panel_title_3", "panel_title_4",
+    "palette_per_column", "palette_col_1", "palette_col_2", "palette_col_3", "palette_col_4",
     # sample labels
     "show_side_labels", "label_side", "label_fontsize", "label_offset_x", "label_offset_y",
     # figure
@@ -56,10 +59,12 @@ GLOBAL_KEYS = (
     "palette", "palette_reverse", "palette_steps", "palette_from", "palette_to", "palette_base_color",
     "palette_group_size", "palette_group_hues",
 ) + tuple(STYLE_KEYS)
-PATTERN_KEY = re.compile(r"(?:vis|ord|_val_lbl|sp_color|extra_offset|yoff|scale|ls|ymode)_\d+$")
+PATTERN_KEY = re.compile(r"(?:vis|ord|_val_lbl|sp_color|extra_offset|yoff|scale|ls|ymode|col)_\d+$")
+# Spectra can be laid out in up to four columns of panels (each column its own figure, sharing the y scale).
+MAX_PANEL_COLUMNS = 4
 BOOL_KEYS = {"tauc_range_set", "tauc_baseline", "tauc_baseline_set", "y_percent", "tauc_fit", "show_eg", "stack", "show_legend", "yrange_auto", "show_yticks", "show_minor",
              "smooth_on", "show_peaks", "peak_label_rotate", "marks_show_value", "bands_label", "show_zoom",
-             "show_indices", "avg_on", "show_side_labels", "show_panel", "palette_reverse", "legend_fit"}
+             "show_indices", "avg_on", "palette_per_column", "show_side_labels", "show_panel", "palette_reverse", "legend_fit"}
 BOUNDS = {
     "global_offset": (0., 3.), "y_major_tick": (0., 1e6), "major_tick": (1e-3, 1e6), "minor_tick": (1e-4, 1e6),
     "norm_at": X_LIMITS,
@@ -71,13 +76,13 @@ BOUNDS = {
     "fig_width": (25 / 25.4, 20.), "fig_height": (25 / 25.4, 20.),
     "font_size": (4, 28), "tick_font_size": (4, 28), "legend_font_size": (4, 28),
     "palette_steps": (0, 12), "palette_from": (1, 10000), "palette_to": (0, 10000),
-    "palette_group_size": (0, 12), "legend_ncol": (1, 6),
+    "palette_group_size": (0, 12), "legend_ncol": (1, 6), "panel_columns": (1, 4),
     "qc_min_points": (2, 100000), "qc_fit_min_points": (3, 100000), "qc_eg_shift_caution": (0.0, 5.0),
     "qc_eg_shift_warning": (0.0, 5.0), "qc_curvature_pct": (0.0, 100.0), "qc_extrapolation": (0.0, 100.0),
     "qc_abs_max": (0.1, 10.0),
 }
 INT_KEYS = {"smooth_window", "smooth_order", "peak_decimals", "marks_decimals", "marks_fontsize", "annotation_font_size",
-            "indices_decimals", "label_fontsize", "palette_steps", "palette_from", "palette_to", "palette_group_size", "legend_ncol",
+            "indices_decimals", "label_fontsize", "palette_steps", "palette_from", "palette_to", "palette_group_size", "legend_ncol", "panel_columns",
             "qc_min_points", "qc_fit_min_points"}
 MAX_AXIS_LABEL = 500
 MAX_MARKS_TEXT = 20000
@@ -156,7 +161,7 @@ def clean_settings(settings: dict) -> dict:
             valid = value in ("日本語", "English")
         elif key == "zoom_location":
             valid = value in ("upper left", "upper right", "lower left", "lower right")
-        elif key in ("x_label", "y_label"):
+        elif key in ("x_label", "y_label") or key.startswith("panel_title_"):
             valid = isinstance(value, str) and len(value) <= MAX_AXIS_LABEL
         elif key == "marks_text":
             valid = isinstance(value, str) and len(value) <= MAX_MARKS_TEXT
@@ -166,7 +171,7 @@ def clean_settings(settings: dict) -> dict:
             valid = value in ("top", "rotated", "none")
         elif key in ("marks_color", "bands_color", "palette_base_color"):
             valid = isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value) is not None
-        elif key == "palette":
+        elif key == "palette" or key.startswith("palette_col_"):
             valid = value in PALETTES
         elif key == "palette_group_hues":
             valid = (isinstance(value, (list, tuple)) and 1 <= len(value) <= 12
@@ -175,6 +180,8 @@ def clean_settings(settings: dict) -> dict:
                 value = list(value)
         elif key == "dpi_export":
             valid = type(value) is int and value in (300, 600)
+        elif re.fullmatch(r"col_\d+", key):
+            valid = type(value) is int and 1 <= value <= MAX_PANEL_COLUMNS
         elif re.fullmatch(r"ord_\d+", key):
             valid = type(value) is int and 1 <= value <= 10000
         elif key.startswith("_val_"):

@@ -6,7 +6,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from collections import OrderedDict
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import hashlib
+import html
 import inspect
 import json
 import os
@@ -17,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from project_io import (
-    GLOBAL_KEYS, PATTERN_KEY, X_LIMITS, ENERGY_LIMITS, X_UNITS, Y_MODES, INPUT_Y_MODES, NORMALIZE_MODES,
+    GLOBAL_KEYS, PATTERN_KEY, MAX_PANEL_COLUMNS, X_LIMITS, ENERGY_LIMITS, X_UNITS, Y_MODES, INPUT_Y_MODES, NORMALIZE_MODES,
     TAUC_TRANSITIONS, LEGEND_LOCATIONS, LINE_STYLES, ProjectError, encode_project, decode_project,
     atomic_save, project_fingerprint, clean_settings,
 )
@@ -43,8 +45,8 @@ from plot_extras import (
     add_mpl_zoom_inset, add_plotly_zoom_inset, top_labels_height,
 )
 
-APP_VERSION = "1.2"
-LAST_UPDATED = "2026-11-27"
+APP_VERSION = "1.3"
+LAST_UPDATED = "2026-12-07"
 LOCAL_MODE = os.environ.get("UVVIS_MAKER_LOCAL") == "1"
 # Named colours in the graph app's format; copy that app's colors.csv here to share its names.
 COLORS_FILE = Path(__file__).resolve().parent / "colors.csv"
@@ -56,6 +58,8 @@ UNIT_TICKS = {"nm": (200.0, 100.0), "um": (0.5, 0.1), "eV": (0.5, 0.1), "cm-1": 
 PLOTLY_DASH = {"solid": "solid", "dashed": "dash", "dotted": "dot", "dashdot": "dashdot"}
 MPL_LINESTYLE = {"solid": "-", "dashed": "--", "dotted": ":", "dashdot": "-."}
 BAND_PRESET = "300-380 UV\n380-780 Vis\n780-2500 NIR"
+# Default palette of each column of panels, left to right (as in XRD Maker): blue, vermilion, green, grey shades.
+COLUMN_PALETTES = ("blues", "oranges", "greens", "greys")
 # The graph app's look (the "figapp" preset) is also how a new project starts, as in Raman Maker:
 # Arial 7 pt labels, 6.5 pt ticks and legend, 0.5 pt axes, 0.9 pt lines, 2.5 pt outward ticks, no top/right frame.
 FIGAPP_STYLE = dict(font_family="Arial", font_size=7.0, tick_font_size=6.5, legend_font_size=6.5,
@@ -385,12 +389,87 @@ def palette_plan():
         plan = {key: palette_base_color() for key, _ in items[:lo - 1] + items[hi:]}
         plan.update(zip([key for key, _ in shaded], grouped_colors(len(shaded), group_size, palette_group_hues(), reverse, steps)))
         return plan, group_size
+    if panel_count() > 1:
+        return _panel_palette_plan(name, reverse, steps)
     visible = [key for key, shown in shaded if shown]
     hidden = [key for key, shown in shaded if not shown]
     plan = {key: palette_base_color() for key, _ in items[:lo - 1] + items[hi:]}
     plan.update(zip(visible, palette_sequence(name, len(visible), reverse, steps)))
     plan.update(zip(hidden, palette_sequence(name, len(shaded), reverse, steps)[len(visible):]))
     return plan, len(visible)
+
+
+# ===== 列（パネル）：各列がそれぞれのスペクトルの重ね描き（XRD Maker と同じ） =====
+def panel_count():
+    """Number of columns of panels (1 = the usual single figure)."""
+    return min(max(_int_or(st.session_state.get("panel_columns"), 1), 1), MAX_PANEL_COLUMNS)
+
+
+def spectrum_panel(i, n=None):
+    """Column (0-based) of spectrum i; a column beyond the current count falls into the last one."""
+    n = panel_count() if n is None else n
+    return min(max(_int_or(st.session_state.get(f"col_{i}"), 1), 1), n) - 1
+
+
+def panel_groups(order):
+    """The given spectrum indices split into the columns, each keeping the given order."""
+    n = panel_count()
+    return [[i for i in order if spectrum_panel(i, n) == c] for c in range(n)]
+
+
+def panel_titles():
+    return [str(st.session_state.get(f"panel_title_{c + 1}") or "") for c in range(panel_count())]
+
+
+def panel_gap_inches(tick_pt):
+    """Space between two columns: room for the tick labels that meet there ("2500" and "300")."""
+    return 2.2 * float(tick_pt) / 72
+
+
+def panel_wspace(n, width_in, left, right, tick_pt):
+    """That space as a fraction of a column's width (matplotlib's wspace)."""
+    gap = panel_gap_inches(tick_pt)
+    column = max((width_in * (right - left) - (n - 1) * gap) / n, 0.1)
+    return gap / column
+
+
+def _spread_columns():
+    """Assign the spectra to the columns in display order, the same number to each (9 in 3 columns: 3 each)."""
+    order, n = spectrum_display_order(), panel_count()
+    for rank, i in enumerate(order):
+        st.session_state[f"col_{i}"] = rank * n // max(len(order), 1) + 1
+    _apply_palette()
+
+
+def column_palette(c, name):
+    """Palette of column c (0-based): its own when "a palette for each column" is on, else the main one (name)."""
+    state = st.session_state
+    if not state.get("palette_per_column", True):
+        return name
+    own = state.get(f"palette_col_{c + 1}", COLUMN_PALETTES[c % len(COLUMN_PALETTES)])
+    return own if own in PALETTES else name
+
+
+def _panel_palette_plan(name, reverse, steps):
+    """With several columns the palette goes by position within each column: the k-th visible spectrum of
+    every column takes the k-th colour of its column's palette (the same depth in every column). The range
+    (palette_from/to) counts positions within a column."""
+    state = st.session_state
+    groups = [[(f"sp_color_{i}", state.get(f"vis_{i}", True) is not False) for i in column]
+              for column in panel_groups(spectrum_display_order())]
+    plan, shaded = {}, []
+    for group in groups:
+        lo, hi = palette_range(len(group))
+        plan.update({key: palette_base_color() for key, _ in group[:lo - 1] + group[hi:]})
+        shaded.append(group[lo - 1:hi])
+    width = max((sum(1 for _, shown in group if shown) for group in shaded), default=0)
+    for c, group in enumerate(shaded):
+        own = column_palette(c, name)
+        visible = [key for key, shown in group if shown]
+        hidden = [key for key, shown in group if not shown]
+        plan.update(zip(visible, palette_sequence(own, width, reverse, steps)))
+        plan.update(zip(hidden, palette_sequence(own, width + len(hidden), reverse, steps)[width:]))
+    return plan, width
 
 
 def palette_group_size():
@@ -622,7 +701,7 @@ def _uploaded_files_changed(widget_key):
     st.session_state["_spectra_bytes"] = {file.name: file.getvalue() for file in files}
 
 
-SPECTRUM_KEY_TEMPLATES = ["vis_{}", "ord_{}", "_val_lbl_{}", "_ver_lbl_{}", "sp_color_{}", "ls_{}", "extra_offset_{}", "yoff_{}", "scale_{}", "ymode_{}"]
+SPECTRUM_KEY_TEMPLATES = ["vis_{}", "ord_{}", "_val_lbl_{}", "_ver_lbl_{}", "sp_color_{}", "ls_{}", "extra_offset_{}", "yoff_{}", "scale_{}", "ymode_{}", "col_{}"]
 
 
 def _remap_file_session_state(old_names: list, new_names: list, key_tmpls: list):
@@ -910,6 +989,37 @@ stack = st.sidebar.checkbox(ui("積み重ねる（自動オフセット）", "St
                                     "Stacks in display order from the bottom. Otherwise the spectra are overlaid, with a Y position and scale factor each."))
 global_offset = st.sidebar.slider(ui("オフセット（曲線の高さの倍率）", "Offset (multiple of the curve height)"), 0.0, 3.0,
                                   _widget_default("global_offset", 1.0), step=0.05, key="global_offset") if stack else 0.0
+_widget_default("panel_columns", 1)
+st.sidebar.selectbox(ui("図の列数", "Columns of panels"), list(range(1, MAX_PANEL_COLUMNS + 1)),
+                     key="panel_columns", on_change=_apply_palette,
+                     help=ui("2 以上にすると、下に出る一覧で各スペクトルを置く列を選べます。列ごとに描き、縦軸の目盛りは全列で共通です。"
+                             "積み重ねは列ごとに下から積みます。列の中の並びは表示順です。列を増やしたら図の幅も広げてください（例：2段幅 180 mm）。",
+                             "With 2 or more, pick each spectrum's column in the list that appears below. Each column is drawn on its own, "
+                             "with the y scale shared by all columns; stacking starts again at the bottom of each column. Within a column the "
+                             "spectra follow the display order. Widen the figure as well (for example, double column, 180 mm)."))
+if panel_count() > 1:
+    for _c in range(panel_count()):
+        _widget_default(f"panel_title_{_c + 1}", "")
+        st.sidebar.text_input(ui("列 {n} の見出し", "Title of column {n}").format(n=_c + 1), key=f"panel_title_{_c + 1}",
+                              help=ui("各列の上に入る見出し（例：2 h）。軸のラベルと同じ書き方が使えます。空欄なら見出しなし。",
+                                      "Shown above the column (e.g. 2 h). Same markup as the axis labels; leave empty for no title."))
+    st.sidebar.markdown(ui("**各スペクトルの列**", "**Column of each spectrum**"))
+    st.sidebar.caption(ui("スペクトルごとに置く列を選びます（左から 1, 2, …）。列の中の並びは表示順です。",
+                          "Pick the column of each spectrum (1, 2, … from the left). Within a column the spectra follow the display order."))
+    for _rank, _i in enumerate(spectrum_display_order(), start=1):
+        if _i >= len(active):
+            continue
+        _name = plain(st.session_state.get(f"_val_lbl_{_i}") or os.path.splitext(active[_i].name)[0])
+        st.session_state[f"col_{_i}"] = spectrum_panel(_i) + 1      # a column beyond the count folds into the last
+        _name_box, _choice_box = st.sidebar.columns([2, 3])
+        _name_box.markdown(f"<div style='padding-top:0.35rem;font-size:0.85rem;overflow-wrap:anywhere'>{_rank}. "
+                           f"{html.escape(_name)}</div>", unsafe_allow_html=True)
+        _choice_box.radio(_name, list(range(1, panel_count() + 1)), key=f"col_{_i}", horizontal=True,
+                          label_visibility="collapsed", on_change=_apply_palette)
+    st.sidebar.button(ui("表示順で列に振り分ける", "Spread over the columns in display order"), on_click=_spread_columns,
+                      **FULL_WIDTH["button"],
+                      help=ui("表示順に、各列へ同じ数ずつ振り分けます（例：9 本を 3 列なら 3 本ずつ）。",
+                              "Assigns the spectra to the columns in display order, the same number to each (9 spectra in 3 columns: 3 each)."))
 if "show_legend" not in st.session_state:
     st.session_state["show_legend"] = True
 show_legend = st.sidebar.checkbox(T["show_legend_cb"], key="show_legend")
@@ -1229,6 +1339,11 @@ _label_height = top_labels_height(marks, bands, x_range=(x_lo, x_hi), label_mode
                                   decimals=marks_decimals, show_band_labels=bands_label, plain=plain,
                                   axes_width_points=fig_width * 72 * (plot_style["margin_right"] - plot_style["margin_left"]),
                                   font_size=marks_fontsize)
+# Column titles sit above the panels (and above any guide labels there): keep room for them under the top edge
+# (the margin setting itself is unchanged).
+if panel_count() > 1 and any(_title.strip() for _title in panel_titles()):
+    _title_room = (float(st.session_state.get("font_size") or 7.0) * 1.3 + 4 + _label_height) / 72 / fig_height
+    plot_style["margin_top"] = max(min(plot_style["margin_top"], 1 - _title_room), plot_style["margin_bottom"] + 0.05)
 if _label_height > 0:
     _needed_top = round(1 - (_label_height + 3) / (fig_height * 72), 3)
     if plot_style["margin_top"] > _needed_top + 0.002:
@@ -1264,7 +1379,8 @@ if active:
 
     for _key, _value in (("palette_group_size", 0),
                          ("palette", DEFAULT_PALETTE), ("palette_reverse", False), ("palette_steps", 0),
-                         ("palette_from", 1), ("palette_to", 0), ("palette_base_color", "#000000")):
+                         ("palette_from", 1), ("palette_to", 0), ("palette_base_color", "#000000"),
+                         ("palette_per_column", True)):
         st.session_state.setdefault(_key, _value)
     if st.session_state["palette"] not in PALETTES:
         st.session_state["palette"] = DEFAULT_PALETTE
@@ -1296,20 +1412,44 @@ if active:
                         help=ui("1 グループ目から順に使います。グループの数より少なければ繰り返します。黄は白地で見えるように、濃い黄（金色〜黄土色）の範囲を使います。",
                                 "Used from the first group on, repeating if there are more groups. Yellow uses its darker part (gold to ochre) so the lines stay visible on white."))
                     st.caption(ui("グループにしている間は、上の「色の組み合わせ」の代わりにこの色を使います。", "While grouping, these hues replace the palette chosen above."))
-                if len(active) >= 2:
-                    _n = len(active)
+                _multi = panel_count() > 1 and not palette_group_size()
+                if _multi:
+                    st.checkbox(ui("列ごとに色の組み合わせを変える", "A palette for each column"), key="palette_per_column",
+                        on_change=_apply_palette,
+                        help=ui("オンにすると、列ごとに色の組み合わせ（濃淡など）を選べます（初期値は左から青・朱・緑・灰の濃淡）。"
+                                "どの列でも、列の中で同じ番目のスペクトルは同じ濃さになります。オフでは上の「色の組み合わせ」を全列で使います。",
+                                "Choose a palette (shades, for example) for each column (by default blue, vermilion, green and grey shades from the left). "
+                                "The same position within every column gets the same depth. Off: the palette above for all columns."))
+                    if st.session_state.get("palette_per_column", True):
+                        for _c, _title in enumerate(panel_titles()):
+                            _widget_default(f"palette_col_{_c + 1}", COLUMN_PALETTES[_c % len(COLUMN_PALETTES)])
+                            st.selectbox(ui("列 {n} の色", "Column {n} palette").format(n=_c + 1)
+                                         + (f" ({plain(_title)})" if _title.strip() else ""),
+                                         list(PALETTES), key=f"palette_col_{_c + 1}",
+                                         format_func=lambda key: PALETTE_NAMES[_lang_code][key], on_change=_apply_palette)
+                elif panel_count() > 1:
+                    st.caption(ui("グループにしている間は、列ではなくグループで色を付けます。", "While grouping, colours follow the groups, not the columns."))
+                # With several columns the range counts positions within each column (the same position, the same depth).
+                _n = max(len(g) for g in panel_groups(spectrum_display_order())) if _multi else len(active)
+                if _n >= 2:
                     _lo, _hi = palette_range(_n)
                     st.session_state["_palette_range"] = (_lo, _hi)
                     st.slider(ui("色を付ける範囲（表示順）", "Coloured spectra (display order)"), min_value=1, max_value=_n,
                         step=1, key="_palette_range", on_change=_set_palette_range, args=(_n,),
                         help=ui("この範囲のスペクトルだけに色の組み合わせ（濃淡）を付けます。範囲外（基板や参照試料など）は「範囲外の色」（初期値は黒）になります。",
                                 "Only these spectra take the palette (shades). Spectra outside the range, such as a substrate or a reference, take the outside colour (black by default)."))
-                    _names = [plain(st.session_state.get(f"_val_lbl_{i}") or os.path.splitext(active[i].name)[0])
-                              for i in spectrum_display_order()]
-                    _outside = _names[:_lo - 1] + _names[_hi:]
-                    _shaded = _names[_lo - 1:_hi]
-                    st.caption(ui("色の組み合わせ：", "Palette: ") + (f"{_shaded[0]} 〜 {_shaded[-1]}" if len(_shaded) > 1 else _shaded[0])
-                               + (ui("　／　範囲外：", "  /  outside: ") + "、".join(_outside) if _outside else ""))
+                    if _multi:
+                        _outside = _lo > 1 or _hi < _n
+                        st.caption(ui("色の組み合わせ：各列の表示順 {lo}〜{hi} 番目（どの列でも同じ番目は同じ濃さ）",
+                                      "Palette: positions {lo}–{hi} of each column in display order (the same position, the same depth in every column)")
+                                   .format(lo=_lo, hi=_hi))
+                    else:
+                        _names = [plain(st.session_state.get(f"_val_lbl_{i}") or os.path.splitext(active[i].name)[0])
+                                  for i in spectrum_display_order()]
+                        _outside = _names[:_lo - 1] + _names[_hi:]
+                        _shaded = _names[_lo - 1:_hi]
+                        st.caption(ui("色の組み合わせ：", "Palette: ") + (f"{_shaded[0]} 〜 {_shaded[-1]}" if len(_shaded) > 1 else _shaded[0])
+                                   + (ui("　／　範囲外：", "  /  outside: ") + "、".join(_outside) if _outside else ""))
                     if _outside:
                         st.color_picker(ui("範囲外の色", "Colour outside the range"), key="palette_base_color",
                                         on_change=_apply_palette,
@@ -1414,7 +1554,8 @@ if active:
         the fitted line is drawn through the same normalisation and offset as its curve.
         """
         curves, skipped = [], []
-        cumulative = 0.0
+        cumulative = {}                       # stacking height reached in each column (one column: the usual stack)
+        n_columns = panel_count()
         for i in sort_idx:
             if not visibles[i]:
                 continue
@@ -1474,10 +1615,11 @@ if active:
                     max_absorbance = float(np.nanmax(absorbance)) if np.isfinite(absorbance).any() else None
             y_low, y_high = float(np.nanmin(y_norm)), float(np.nanmax(y_norm))
             span = max(y_high - y_low, 1e-12)
+            column = spectrum_panel(i, n_columns)
             if stack:
-                baseline_y = cumulative + float(st.session_state.get(f"extra_offset_{i}", 0.0)) * span - y_low
+                baseline_y = cumulative.get(column, 0.0) + float(st.session_state.get(f"extra_offset_{i}", 0.0)) * span - y_low
                 pscale = 1.0
-                cumulative += global_offset * span
+                cumulative[column] = cumulative.get(column, 0.0) + global_offset * span
             else:
                 baseline_y = abs_offsets[i]
                 pscale = scales[i]
@@ -1488,7 +1630,7 @@ if active:
                            "mode": mode, "percent": percent, "source": source, "conversion": conversion, "invalid": invalid,
                            "clipped": clipped, "fit": fit if fit and fit["ok"] else None, "fit_attempt": fit,
                            "dependence": dependence, "bl": baseline, "max_absorbance": max_absorbance,
-                           "n_range": int(mask.sum())})
+                           "n_range": int(mask.sum()), "column": column})
         return curves, skipped
 
     def to_plot(curve, raw):
@@ -1700,39 +1842,56 @@ if active:
     # What the legend ended up with after fitting: its font size and the axes' right edge (figure fraction).
     legend_layout = {"font": legend_font_size, "right": plot_style["margin_right"]}
 
-    def place_legend(fig, ax, handles):
-        """Draw the legend and, when asked, keep it inside the figure.
+    def place_legend(fig, placements):
+        """Draw the legends and, when asked, keep them inside the figure.
 
-        Outside right: the axes' right edge moves left by the legend's width (down to 45 % of the figure
-        for the axes), then the text shrinks. Inside: the text shrinks until the legend is no wider or
-        taller than the axes. Sizes go down in 0.5 pt steps to 4 pt.
+        ``placements`` is [(axes, handles)]: one legend for the single figure, one per column of panels, or one
+        for all columns outside the last one on the right. Outside right: the axes' right edge moves left by the
+        legend's width (down to 45 % of the figure for the axes), then the text shrinks. Inside: the text shrinks
+        until every legend is no wider or taller than its axes. Sizes go down in 0.5 pt steps to 4 pt; all
+        legends keep one size.
         """
         outside = legend_loc == "outside right"
+        n_columns = len(fig_panels(fig))
         size = float(legend_font_size)
         while True:
-            if ax.get_legend() is not None:
-                ax.get_legend().remove()
-            legend = ax.legend(handles=handles, frameon=False, ncol=legend_ncol, fontsize=size,
-                               columnspacing=1.0, handlelength=1.6, handletextpad=0.5, labelspacing=0.3,
-                               borderaxespad=0.3, **mpl_legend_options())
+            legends = []
+            for ax, handles in placements:
+                if ax.get_legend() is not None:
+                    ax.get_legend().remove()
+                legends.append(ax.legend(handles=handles, frameon=False, ncol=legend_ncol, fontsize=size,
+                                         columnspacing=1.0, handlelength=1.6, handletextpad=0.5, labelspacing=0.3,
+                                         borderaxespad=0.3, **mpl_legend_options()))
             apply_mpl_style(fig, plot_style)
             right = plot_style["margin_right"]
             if not legend_fit:
                 break
             fig.canvas.draw()
-            box, figure_box = legend.get_window_extent(), fig.bbox
+            figure_box = fig.bbox
             if outside:
+                box = legends[-1].get_window_extent()
                 right = min(right, 1.0 - box.width / figure_box.width - 0.025)
                 fits = right - plot_style["margin_left"] >= 0.45 and box.height <= 0.98 * figure_box.height
                 right = max(right, plot_style["margin_left"] + 0.45)
                 fig.subplots_adjust(right=right)
+                if n_columns > 1:          # the columns keep their gap
+                    fig.subplots_adjust(wspace=panel_wspace(n_columns, fig_width, plot_style["margin_left"], right, tick_font_size))
             else:
-                axes_box = ax.get_window_extent()
-                fits = box.width <= 0.98 * axes_box.width and box.height <= 0.98 * axes_box.height
+                fits = True
+                for legend, (ax, _) in zip(legends, placements):
+                    box, axes_box = legend.get_window_extent(), ax.get_window_extent()
+                    fits = fits and box.width <= 0.98 * axes_box.width and box.height <= 0.98 * axes_box.height
             if fits or size <= 4.0:
                 break
             size = max(4.0, size - 0.5)
         legend_layout.update(font=float(size), right=float(right))
+
+    def fig_panels(fig):
+        """The figure's columns of panels (its main axes, left to right; insets are not among them)."""
+        return [ax for ax in fig.axes if getattr(ax, "_uvvis_panel", False)]
+
+    def column_curves(c):
+        return [curve for curve in curves if curve["column"] == c]
 
     # ===== 図の生成 =====
     @plt.rc_context()
@@ -1744,138 +1903,210 @@ if active:
                              "legend.fontsize": legend_font_size, "legend.title_fontsize": legend_font_size})
         major_len, minor_len = plot_style["tick_length"], plot_style["tick_length"] / 2
         direction = "in" if plot_style["tick_direction"] == "auto" else plot_style["tick_direction"]
-        fig, ax = plt.subplots(figsize=(fig_width, fig_height))
-        ax.xaxis.set_major_locator(MultipleLocator(major_tick))
-        ax.tick_params(which="major", axis="both", length=major_len, direction=direction)
-        if show_minor and minor_tick:
-            ax.xaxis.set_minor_locator(MultipleLocator(minor_tick))
-            ax.tick_params(which="minor", axis="both", length=minor_len, direction=direction)
-        if not plot_style["axes_box"]:
-            ax.spines["top"].set_visible(False)
-            ax.spines["right"].set_visible(False)
+        n_columns = panel_count()
+        if n_columns == 1:
+            fig, ax = plt.subplots(figsize=(fig_width, fig_height))
+            axes = [ax]
+        else:
+            # One column of panels per group of spectra; the columns share the y scale (tick labels on the first).
+            fig, axes = plt.subplots(1, n_columns, figsize=(fig_width, fig_height), sharey=True,
+                                     gridspec_kw=dict(wspace=panel_wspace(n_columns, fig_width, plot_style["margin_left"],
+                                                                          plot_style["margin_right"], tick_font_size)))
+            axes = list(axes)
+        titles = panel_titles() if n_columns > 1 else [""]
 
-        prepared, legend_lines = [], []
-        for curve in curves:
-            i = curve["index"]
-            line, = ax.plot(curve["x"], curve["y"], color=colors_sel[i], linewidth=plot_style["line_width"],
-                            linestyle=MPL_LINESTYLE[line_styles[i]], label=rich(labels[i]))
-            legend_lines.append(line)
-            finite = np.isfinite(curve["y"])          # the inset draws the finite points only
-            prepared.append(PreparedCurve(rich(labels[i]), curve["x"][finite], curve["y"][finite], colors_sel[i], plot_style["line_width"]))
-            if show_peaks:
-                pks = detect_peaks(curve["x_nm"], curve["y"], peak_prom, float(peak_distance), peak_kind)
-                if len(pks):
-                    ax.plot(curve["x"][pks], curve["y"][pks], "v" if peak_kind == "max" else "^", color=colors_sel[i], markersize=4, linestyle="none")
-                    for pk in pks:
-                        ax.annotate(f"{curve['x'][pk]:.{int(peak_decimals)}f}", xy=(curve["x"][pk], curve["y"][pk]),
-                                    xytext=(0, 6 if peak_kind == "max" else -6), textcoords="offset points",
-                                    ha="center", va="bottom" if peak_kind == "max" else "top", fontsize=annotation_font_size,
-                                    color=colors_sel[i], rotation=90 if peak_label_rotate else 0)
-            segment = fit_line(curve)
-            if segment:
-                x0, x1, y0, y1 = segment
-                ax.plot([x0, x1], [y0, y1], color=colors_sel[i], linewidth=plot_style["reference_line_width"], linestyle="--", zorder=4)
-                b_segment = baseline_segment(curve)
-                if b_segment:
-                    bx0, bx1, by0, by1 = b_segment
-                    ax.plot([bx0, bx1], [by0, by1], color=colors_sel[i], linewidth=plot_style["reference_line_width"], linestyle=":", zorder=4)
-                if show_eg:
-                    eg_value, point, _method = eg_shown(curve)
-                    ax_x, ax_y, ha, va, shift = eg_label_anchor(segment, point)
-                    ax.annotate(f"$E_\\mathrm{{g}}$ = {eg_value:.2f} eV{eg_suffix(curve)}", xy=(ax_x, ax_y), xytext=shift, textcoords="offset points",
-                                ha=ha, va=va, fontsize=annotation_font_size, color=colors_sel[i],
-                                bbox=dict(fc="white", ec="none", alpha=0.7, pad=1))
-        if show_side_labels:
-            for curve in curves:
+        panels = []
+        for c, ax in enumerate(axes):
+            ax._uvvis_panel = True
+            ax.xaxis.set_major_locator(MultipleLocator(major_tick))
+            ax.tick_params(which="major", axis="both", length=major_len, direction=direction)
+            if show_minor and minor_tick:
+                ax.xaxis.set_minor_locator(MultipleLocator(minor_tick))
+                ax.tick_params(which="minor", axis="both", length=minor_len, direction=direction)
+            if not plot_style["axes_box"]:
+                ax.spines["top"].set_visible(False)
+                ax.spines["right"].set_visible(False)
+
+            panel_curves = column_curves(c)
+            prepared, legend_lines = [], []
+            for curve in panel_curves:
                 i = curve["index"]
-                x_pos, y_pos = label_anchor(curve)
-                ax.text(x_pos, y_pos, rich(labels[i]), color=colors_sel[i], fontsize=label_fontsize,
-                        ha="left" if label_side == "左" else "right", va="center",
-                        bbox=dict(fc="white", ec="none", alpha=0.6, pad=1))
+                line, = ax.plot(curve["x"], curve["y"], color=colors_sel[i], linewidth=plot_style["line_width"],
+                                linestyle=MPL_LINESTYLE[line_styles[i]], label=rich(labels[i]))
+                legend_lines.append(line)
+                finite = np.isfinite(curve["y"])          # the inset draws the finite points only
+                prepared.append(PreparedCurve(rich(labels[i]), curve["x"][finite], curve["y"][finite], colors_sel[i], plot_style["line_width"]))
+                if show_peaks:
+                    pks = detect_peaks(curve["x_nm"], curve["y"], peak_prom, float(peak_distance), peak_kind)
+                    if len(pks):
+                        ax.plot(curve["x"][pks], curve["y"][pks], "v" if peak_kind == "max" else "^", color=colors_sel[i], markersize=4, linestyle="none")
+                        for pk in pks:
+                            ax.annotate(f"{curve['x'][pk]:.{int(peak_decimals)}f}", xy=(curve["x"][pk], curve["y"][pk]),
+                                        xytext=(0, 6 if peak_kind == "max" else -6), textcoords="offset points",
+                                        ha="center", va="bottom" if peak_kind == "max" else "top", fontsize=annotation_font_size,
+                                        color=colors_sel[i], rotation=90 if peak_label_rotate else 0)
+                segment = fit_line(curve)
+                if segment:
+                    x0, x1, y0, y1 = segment
+                    ax.plot([x0, x1], [y0, y1], color=colors_sel[i], linewidth=plot_style["reference_line_width"], linestyle="--", zorder=4)
+                    b_segment = baseline_segment(curve)
+                    if b_segment:
+                        bx0, bx1, by0, by1 = b_segment
+                        ax.plot([bx0, bx1], [by0, by1], color=colors_sel[i], linewidth=plot_style["reference_line_width"], linestyle=":", zorder=4)
+                    if show_eg:
+                        eg_value, point, _method = eg_shown(curve)
+                        ax_x, ax_y, ha, va, shift = eg_label_anchor(segment, point)
+                        ax.annotate(f"$E_\\mathrm{{g}}$ = {eg_value:.2f} eV{eg_suffix(curve)}", xy=(ax_x, ax_y), xytext=shift, textcoords="offset points",
+                                    ha=ha, va=va, fontsize=annotation_font_size, color=colors_sel[i],
+                                    bbox=dict(fc="white", ec="none", alpha=0.7, pad=1))
+            if show_side_labels:
+                for curve in panel_curves:
+                    i = curve["index"]
+                    x_pos, y_pos = label_anchor(curve)
+                    ax.text(x_pos, y_pos, rich(labels[i]), color=colors_sel[i], fontsize=label_fontsize,
+                            ha="left" if label_side == "左" else "right", va="center",
+                            bbox=dict(fc="white", ec="none", alpha=0.6, pad=1))
+            ax.set_xlim(x_lo, x_hi)
+            panels.append((ax, panel_curves, prepared, legend_lines))
 
-        ax.set_xlim(x_lo, x_hi)
-        if yrange is not None:
-            ax.set_ylim(yrange)
-        elif curves:
-            ys = np.concatenate([c["y"] for c in curves])
-            low, high = float(np.nanmin(ys)), float(np.nanmax(ys))
-            span = high - low if high > low else max(abs(high), 1.0)
-            # Room for the peak labels above the maxima (or below the minima).
-            pad_top = 0.12 if show_peaks and peak_kind == "max" else 0.04
-            pad_bottom = 0.12 if show_peaks and peak_kind == "min" else 0.04
-            ax.set_ylim(low - pad_bottom * span, high + pad_top * span)
-        if y_major_tick and y_major_tick > 0:
-            ax.yaxis.set_major_locator(MultipleLocator(y_major_tick))
-        if not show_yticks:
-            ax.set_yticks([])
-        ax.set_xlabel(rich(x_title))
-        ax.set_ylabel(rich(y_title))
-        add_mpl_bands(ax, bands, color=bands_color, alpha=bands_alpha, show_label=bands_label, font_size=marks_fontsize, rich=rich, x_range=(x_lo, x_hi))
-        add_mpl_marks(ax, marks, color=marks_color, linestyle=MPL_LINESTYLE[marks_style], linewidth=plot_style["reference_line_width"],
-                      label_mode=marks_label_mode, show_value=marks_show_value, decimals=marks_decimals, font_size=marks_fontsize,
-                      rich=rich, x_range=(x_lo, x_hi))
+        for c, ax in enumerate(axes):
+            if yrange is not None:
+                ax.set_ylim(yrange)
+            elif curves:
+                ys = np.concatenate([curve["y"] for curve in curves])      # all columns: one y scale
+                low, high = float(np.nanmin(ys)), float(np.nanmax(ys))
+                span = high - low if high > low else max(abs(high), 1.0)
+                # Room for the peak labels above the maxima (or below the minima).
+                pad_top = 0.12 if show_peaks and peak_kind == "max" else 0.04
+                pad_bottom = 0.12 if show_peaks and peak_kind == "min" else 0.04
+                ax.set_ylim(low - pad_bottom * span, high + pad_top * span)
+            if y_major_tick and y_major_tick > 0:
+                ax.yaxis.set_major_locator(MultipleLocator(y_major_tick))
+            if not show_yticks:
+                ax.set_yticks([])
+            ax.set_xlabel(rich(x_title))
+            if c == 0:
+                ax.set_ylabel(rich(y_title))
+            if titles[c]:
+                ax.set_title(rich(titles[c]), fontsize=font_size, pad=4 + _label_height)
+            add_mpl_bands(ax, bands, color=bands_color, alpha=bands_alpha, show_label=bands_label, font_size=marks_fontsize, rich=rich, x_range=(x_lo, x_hi))
+            add_mpl_marks(ax, marks, color=marks_color, linestyle=MPL_LINESTYLE[marks_style], linewidth=plot_style["reference_line_width"],
+                          label_mode=marks_label_mode, show_value=marks_show_value, decimals=marks_decimals, font_size=marks_fontsize,
+                          rich=rich, x_range=(x_lo, x_hi))
         apply_mpl_style(fig, plot_style)
-        if show_legend and legend_lines:
-            ordered = [legend_lines[k] for k in legend_order(curves)]
-            ordered = [h for h in ordered if h.get_label() and not h.get_label().startswith("_")]
-            if ordered:
-                place_legend(fig, ax, ordered)
+        if show_legend:
+            placements = []
+            for ax, panel_curves, _prepared, legend_lines in panels:
+                ordered = [legend_lines[k] for k in legend_order(panel_curves)]
+                ordered = [h for h in ordered if h.get_label() and not h.get_label().startswith("_")]
+                if ordered:
+                    placements.append((ax, ordered))
+            if n_columns > 1 and legend_loc == "outside right" and placements:
+                # One legend right of the last column: every name and colour once, column after column.
+                seen, merged = set(), []
+                for _ax, handles in placements:
+                    for h in handles:
+                        if (h.get_label(), h.get_color()) not in seen:
+                            seen.add((h.get_label(), h.get_color()))
+                            merged.append(h)
+                placements = [(axes[-1], merged)]
+            if placements:
+                place_legend(fig, placements)
         if show_zoom and y_mode != "tauc" and x_min <= zoom_range[0] < zoom_range[1] <= x_max:
-            add_mpl_zoom_inset(ax, prepared, range_in_unit(zoom_range[0], zoom_range[1], x_unit), location=zoom_location,
-                               font_size=annotation_font_size, unit_text=unit_text)
+            for ax, _panel_curves, prepared, _lines in panels:
+                add_mpl_zoom_inset(ax, prepared, range_in_unit(zoom_range[0], zoom_range[1], x_unit), location=zoom_location,
+                                   font_size=annotation_font_size, unit_text=unit_text)
         return fig
 
     # ===== インタラクティブ Plotly プレビュー =====
     def build_plotly_figure(show_legend=show_legend):
-        pfig = go.Figure()
-        prepared, legend_traces = [], []
+        n_columns = panel_count()
+        if n_columns == 1:
+            pfig = go.Figure()
+        else:
+            plot_width = fig_width * (plot_style["margin_right"] - plot_style["margin_left"])
+            pfig = make_subplots(rows=1, cols=n_columns, shared_yaxes=True,
+                                 horizontal_spacing=min(0.2, panel_gap_inches(tick_font_size) / max(plot_width, 0.1)),
+                                 subplot_titles=[mpl_to_plotly(t) for t in panel_titles()])
         family = css_font_stack(plot_style["font_family"])
-        for curve in curves:
-            i = curve["index"]
-            pfig.add_trace(go.Scatter(x=curve["x"], y=curve["y"], name=mpl_to_plotly(labels[i]),
-                                      line=dict(color=colors_sel[i], width=plot_style["line_width"] * 4 / 3, dash=PLOTLY_DASH[line_styles[i]]),
-                                      mode="lines", showlegend=show_legend,
-                                      hovertemplate=plain(labels[i]) + "<br>x=%{x:.4g} " + unit_text + "<br>y=%{y:.4g}<extra></extra>"))
-            legend_traces.append(len(pfig.data) - 1)
-            finite = np.isfinite(curve["y"])
-            prepared.append(PreparedCurve(mpl_to_plotly(labels[i]), curve["x"][finite], curve["y"][finite], colors_sel[i], plot_style["line_width"]))
-            if show_peaks:
-                pks = detect_peaks(curve["x_nm"], curve["y"], peak_prom, float(peak_distance), peak_kind)
-                if len(pks):
-                    pfig.add_trace(go.Scatter(x=curve["x"][pks], y=curve["y"][pks], mode="markers+text",
-                                              marker=dict(color=colors_sel[i], symbol="triangle-down" if peak_kind == "max" else "triangle-up", size=7),
-                                              text=[f"{curve['x'][pk]:.{int(peak_decimals)}f}" for pk in pks],
-                                              textposition="top center" if peak_kind == "max" else "bottom center",
-                                              textfont=dict(size=annotation_font_size, color=colors_sel[i], family=family), showlegend=False, hoverinfo="skip"))
-            segment = fit_line(curve)
-            if segment:
-                x0, x1, y0, y1 = segment
-                pfig.add_trace(go.Scatter(x=[x0, x1], y=[y0, y1], mode="lines", line=dict(color=colors_sel[i], width=plot_style["reference_line_width"] * 4 / 3, dash="dash"),
-                                          showlegend=False, hovertemplate=f"E<sub>g</sub> = {curve['fit']['eg']:.3f} eV<extra></extra>"))
-                b_segment = baseline_segment(curve)
-                if b_segment:
-                    bx0, bx1, by0, by1 = b_segment
-                    pfig.add_trace(go.Scatter(x=[bx0, bx1], y=[by0, by1], mode="lines", line=dict(color=colors_sel[i], width=plot_style["reference_line_width"] * 4 / 3, dash="dot"),
-                                              showlegend=False, hovertemplate=f"E<sub>g</sub> (baseline) = {curve['bl']['eg']:.3f} eV<extra></extra>"))
-                if show_eg:
-                    eg_value, point, _method = eg_shown(curve)
-                    ax_x, ax_y, ha, va, shift = eg_label_anchor(segment, point)
-                    pfig.add_annotation(x=ax_x, y=ax_y, text=f"<i>E</i><sub>g</sub> = {eg_value:.2f} eV{eg_suffix(curve)}", showarrow=False,
-                                        xanchor=ha, yanchor={"center": "middle", "bottom": "bottom"}[va], xshift=shift[0], yshift=shift[1],
-                                        bgcolor="rgba(255,255,255,0.7)", font=dict(size=annotation_font_size, color=colors_sel[i], family=family))
-            if show_side_labels:
-                x_pos, y_pos = label_anchor(curve)
-                pfig.add_trace(go.Scatter(x=[x_pos], y=[y_pos], mode="text", text=[mpl_to_plotly(labels[i])],
-                                          textposition="middle right" if label_side == "左" else "middle left",
-                                          textfont=dict(color=colors_sel[i], size=label_fontsize, family=family), showlegend=False, hoverinfo="skip"))
-        for rank, k in enumerate(legend_order(curves), start=1):
-            pfig.data[legend_traces[k]].legendrank = rank
+        for annotation in pfig.layout.annotations:          # the column titles
+            annotation.font = dict(size=font_size, color="black", family=family)
 
-        add_plotly_bands(pfig, bands, color=bands_color, alpha=bands_alpha, show_label=bands_label, font_size=marks_fontsize,
-                         to_html=mpl_to_plotly, x_range=(x_lo, x_hi), font_family=family)
-        add_plotly_marks(pfig, marks, color=marks_color, dash=PLOTLY_DASH[marks_style], width=plot_style["reference_line_width"],
-                         label_mode=marks_label_mode, show_value=marks_show_value, decimals=marks_decimals, font_size=marks_fontsize,
-                         to_html=mpl_to_plotly, x_range=(x_lo, x_hi), font_family=family)
+        def axes_of(c):
+            return ("x", "y") if c == 0 else (f"x{c + 1}", f"y{c + 1}")
+
+        def add(trace, c):
+            if n_columns == 1:
+                pfig.add_trace(trace)
+            else:
+                pfig.add_trace(trace, row=1, col=c + 1)
+
+        panels, ranked, seen = [], [], set()
+        for c in range(n_columns):
+            xref, yref = axes_of(c)
+            panel_curves = column_curves(c)
+            prepared, legend_traces = [], []
+            for curve in panel_curves:
+                i = curve["index"]
+                # One legend for all columns: a name and colour repeated in another column is listed once.
+                name = mpl_to_plotly(labels[i])
+                entry = (name, colors_sel[i])
+                trace = go.Scatter(x=curve["x"], y=curve["y"], name=name,
+                                   line=dict(color=colors_sel[i], width=plot_style["line_width"] * 4 / 3, dash=PLOTLY_DASH[line_styles[i]]),
+                                   mode="lines", showlegend=show_legend and (n_columns == 1 or entry not in seen),
+                                   hovertemplate=plain(labels[i]) + "<br>x=%{x:.4g} " + unit_text + "<br>y=%{y:.4g}<extra></extra>")
+                if n_columns > 1:
+                    trace.legendgroup = f"spectrum:{name}:{colors_sel[i]}"
+                seen.add(entry)
+                add(trace, c)
+                legend_traces.append(len(pfig.data) - 1)
+                finite = np.isfinite(curve["y"])
+                prepared.append(PreparedCurve(name, curve["x"][finite], curve["y"][finite], colors_sel[i], plot_style["line_width"]))
+                if show_peaks:
+                    pks = detect_peaks(curve["x_nm"], curve["y"], peak_prom, float(peak_distance), peak_kind)
+                    if len(pks):
+                        add(go.Scatter(x=curve["x"][pks], y=curve["y"][pks], mode="markers+text",
+                                       marker=dict(color=colors_sel[i], symbol="triangle-down" if peak_kind == "max" else "triangle-up", size=7),
+                                       text=[f"{curve['x'][pk]:.{int(peak_decimals)}f}" for pk in pks],
+                                       textposition="top center" if peak_kind == "max" else "bottom center",
+                                       textfont=dict(size=annotation_font_size, color=colors_sel[i], family=family), showlegend=False, hoverinfo="skip"), c)
+                segment = fit_line(curve)
+                if segment:
+                    x0, x1, y0, y1 = segment
+                    add(go.Scatter(x=[x0, x1], y=[y0, y1], mode="lines", line=dict(color=colors_sel[i], width=plot_style["reference_line_width"] * 4 / 3, dash="dash"),
+                                   showlegend=False, hovertemplate=f"E<sub>g</sub> = {curve['fit']['eg']:.3f} eV<extra></extra>"), c)
+                    b_segment = baseline_segment(curve)
+                    if b_segment:
+                        bx0, bx1, by0, by1 = b_segment
+                        add(go.Scatter(x=[bx0, bx1], y=[by0, by1], mode="lines", line=dict(color=colors_sel[i], width=plot_style["reference_line_width"] * 4 / 3, dash="dot"),
+                                       showlegend=False, hovertemplate=f"E<sub>g</sub> (baseline) = {curve['bl']['eg']:.3f} eV<extra></extra>"), c)
+                    if show_eg:
+                        eg_value, point, _method = eg_shown(curve)
+                        ax_x, ax_y, ha, va, shift = eg_label_anchor(segment, point)
+                        annotation = dict(x=ax_x, y=ax_y, text=f"<i>E</i><sub>g</sub> = {eg_value:.2f} eV{eg_suffix(curve)}", showarrow=False,
+                                          xanchor=ha, yanchor={"center": "middle", "bottom": "bottom"}[va], xshift=shift[0], yshift=shift[1],
+                                          bgcolor="rgba(255,255,255,0.7)", font=dict(size=annotation_font_size, color=colors_sel[i], family=family))
+                        if n_columns > 1:
+                            annotation.update(xref=xref, yref=yref)
+                        pfig.add_annotation(**annotation)
+                if show_side_labels:
+                    x_pos, y_pos = label_anchor(curve)
+                    add(go.Scatter(x=[x_pos], y=[y_pos], mode="text", text=[name],
+                                   textposition="middle right" if label_side == "左" else "middle left",
+                                   textfont=dict(color=colors_sel[i], size=label_fontsize, family=family), showlegend=False, hoverinfo="skip"), c)
+            # Legend from top to bottom as the spectra are placed, column after column.
+            ranked.extend(legend_traces[k] for k in legend_order(panel_curves))
+            panels.append((xref, yref, prepared))
+        for rank, k in enumerate(ranked, start=1):
+            pfig.data[k].legendrank = rank
+
+        for xref, yref, _prepared in panels:
+            extra = {} if n_columns == 1 else dict(xref=xref, yref=yref)
+            add_plotly_bands(pfig, bands, color=bands_color, alpha=bands_alpha, show_label=bands_label, font_size=marks_fontsize,
+                             to_html=mpl_to_plotly, x_range=(x_lo, x_hi), font_family=family, **extra)
+            add_plotly_marks(pfig, marks, color=marks_color, dash=PLOTLY_DASH[marks_style], width=plot_style["reference_line_width"],
+                             label_mode=marks_label_mode, show_value=marks_show_value, decimals=marks_decimals, font_size=marks_fontsize,
+                             to_html=mpl_to_plotly, x_range=(x_lo, x_hi), font_family=family, **extra)
         tick_px = plot_style["tick_length"] * 4 / 3
         ticks = {"in": "inside", "out": "outside"}.get(plot_style["tick_direction"], "inside")
         minor_cfg = dict(ticks=ticks, dtick=minor_tick, ticklen=tick_px / 2, showgrid=False) if (show_minor and minor_tick) else {}
@@ -1891,6 +2122,8 @@ if active:
         if y_major_tick and y_major_tick > 0:
             yaxis.update(dtick=y_major_tick)
         pfig.update_yaxes(**yaxis)
+        for c in range(2, n_columns + 1):        # the y title and tick labels on the first column only; one y scale
+            pfig.update_yaxes(title_text="", showticklabels=False, matches="y", row=1, col=c)
         legend_positions = {"upper right": (1.0, 1.0, "right", "top"), "upper left": (0.0, 1.0, "left", "top"),
                             "lower right": (1.0, 0.0, "right", "bottom"), "lower left": (0.0, 0.0, "left", "bottom"),
                             "center right": (1.0, 0.5, "right", "middle"), "center left": (0.0, 0.5, "left", "middle"),
@@ -1911,8 +2144,10 @@ if active:
                         b=int(fig_height * 96 * plot_style["margin_bottom"])),
         )
         if show_zoom and y_mode != "tauc" and x_min <= zoom_range[0] < zoom_range[1] <= x_max:
-            add_plotly_zoom_inset(pfig, prepared, range_in_unit(zoom_range[0], zoom_range[1], x_unit), location=zoom_location,
-                                  font_size=annotation_font_size, unit_text=unit_text, hover_unit=unit_text)
+            for xref, yref, prepared in panels:
+                extra = {} if n_columns == 1 else dict(parent_xaxis=xref, parent_yaxis=yref)
+                add_plotly_zoom_inset(pfig, prepared, range_in_unit(zoom_range[0], zoom_range[1], x_unit), location=zoom_location,
+                                      font_size=annotation_font_size, unit_text=unit_text, hover_unit=unit_text, **extra)
         return pfig
 
     # ===== 光学指標 =====
