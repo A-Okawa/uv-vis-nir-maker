@@ -25,6 +25,8 @@ ENERGY_LIMITS = (0.1, 12.0)              # eV
 X_UNITS = ("nm", "um", "eV", "cm-1")
 Y_MODES = ("as_measured", "T", "A", "R", "KM", "tauc")
 INPUT_Y_MODES = ("auto", "T%", "T", "A", "R%", "R", "KM")
+# Per spectrum, log10(1/R) (reflectance exported as "Abs") can also be chosen; it is never a default for files.
+SPECTRUM_Y_MODES = INPUT_Y_MODES[1:] + ("LR",)
 NORMALIZE_MODES = ("none", "max", "window", "minmax", "at", "area")
 TAUC_TRANSITIONS = ("direct", "indirect", "direct_forbidden", "indirect_forbidden")
 LEGEND_LOCATIONS = ("best", "upper right", "upper left", "lower right", "lower left", "center right", "center left",
@@ -146,7 +148,7 @@ def clean_settings(settings: dict) -> dict:
         elif key == "tauc_eg_method":
             valid = value in ("axis", "baseline")
         elif key.startswith("ymode_"):
-            valid = value in ("auto",) + INPUT_Y_MODES[1:]
+            valid = value in ("auto",) + SPECTRUM_Y_MODES
         elif key == "normalize_mode":
             valid = value in NORMALIZE_MODES
         elif key == "legend_loc":

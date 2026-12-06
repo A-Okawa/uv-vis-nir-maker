@@ -72,13 +72,19 @@ def range_in_unit(x_min_nm: float, x_max_nm: float, unit: str) -> tuple[float, f
 
 
 # ------------------------------------------------------------------------------------------- ordinates
+# "LR" is log10(1/R): reflectance written as an apparent absorbance (integrating-sphere exports labelled "Abs").
+# It is a reflectance quantity: R = 10^(−y). It is never guessed; the person chooses it for a spectrum.
+REFLECTANCE_MODES = ("R", "KM", "LR")
+
+
 def _check_mode(mode: str):
-    if mode not in ("T", "A", "R", "KM"):
+    if mode not in ("T", "A", "R", "KM", "LR"):
         raise ValueError(f"Unknown ordinate kind '{mode}'.")
 
 
 def invalid_for_conversion(y, from_mode: str, from_percent: bool, to_mode: str) -> np.ndarray:
-    """Points whose converted value does not exist: T ≤ 0 → A; R ≤ 0 or R > 1 → F(R); F(R) < 0 → R."""
+    """Points whose converted value does not exist: T ≤ 0 → A; R ≤ 0 or R > 1 → F(R); F(R) < 0 → R;
+    log(1/R) < 0 (R > 1) → F(R)."""
     y = np.asarray(y, dtype=float)
     bad = ~np.isfinite(y)
     if from_mode == "T" and to_mode == "A":
@@ -87,6 +93,8 @@ def invalid_for_conversion(y, from_mode: str, from_percent: bool, to_mode: str) 
         r = y / 100.0 if from_percent else y
         bad |= (r <= 0) | (r > 1)
     elif from_mode == "KM" and to_mode == "R":
+        bad |= y < 0
+    elif from_mode == "LR" and to_mode == "KM":
         bad |= y < 0
     elif from_mode == "A" and to_mode == "KM" or from_mode == "KM" and to_mode == "A":
         bad[:] = True
@@ -104,22 +112,27 @@ def transmittance_fraction(y, mode: str, percent: bool) -> np.ndarray:
 
 
 def reflectance_fraction(y, mode: str, percent: bool) -> np.ndarray:
-    """R as a fraction (0–1) from R or F(R) values."""
+    """R as a fraction (0–1) from R, F(R) or log10(1/R) values."""
     y = np.asarray(y, dtype=float)
     if mode == "R":
         return y / 100.0 if percent else y.copy()
+    if mode == "LR":
+        return np.power(10.0, -y)
     if mode == "KM":
         f = np.where(y >= 0, y, np.nan)                   # F(R) < 0 has no reflectance
         with np.errstate(invalid="ignore"):
             # 1 + f − √(f² + 2f), written without the cancellation that loses it for large f
             return 1.0 / (1.0 + f + np.sqrt(f * f + 2.0 * f))
-    raise ValueError("Reflectance can be derived from reflectance or the Kubelka–Munk function only.")
+    raise ValueError("Reflectance can be derived from reflectance, log10(1/R) or the Kubelka–Munk function only.")
 
 
 def convert_y(y, from_mode: str, from_percent: bool, to_mode: str, to_percent: bool = False) -> np.ndarray:
-    """Convert between T ↔ A and R ↔ F(R). T/A and R/F(R) are different quantities: converting across is an error."""
+    """Convert between T ↔ A and R ↔ F(R) (and from log10(1/R) to R or F(R)). T/A and R/F(R) are different
+    quantities: converting across is an error."""
     _check_mode(from_mode)
     _check_mode(to_mode)
+    if to_mode == "LR":
+        raise ValueError("log10(1/R) is an input kind only.")
     y = np.asarray(y, dtype=float)
     if from_mode in ("T", "A"):
         if to_mode not in ("T", "A"):

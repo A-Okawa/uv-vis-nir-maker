@@ -45,7 +45,7 @@ from plot_extras import (
     add_mpl_zoom_inset, add_plotly_zoom_inset, top_labels_height,
 )
 
-APP_VERSION = "1.3"
+APP_VERSION = "1.3.1"
 LAST_UPDATED = "2026-12-07"
 LOCAL_MODE = os.environ.get("UVVIS_MAKER_LOCAL") == "1"
 # Named colours in the graph app's format; copy that app's colors.csv here to share its names.
@@ -762,7 +762,8 @@ def _input_defaults():
     return unit, modes.get(choice)
 
 
-VALUE_KIND_MODES = {"T%": ("T", True), "T": ("T", False), "A": ("A", False), "R%": ("R", True), "R": ("R", False), "KM": ("KM", False)}
+VALUE_KIND_MODES = {"T%": ("T", True), "T": ("T", False), "A": ("A", False), "R%": ("R", True), "R": ("R", False), "KM": ("KM", False),
+                    "LR": ("LR", False)}     # log10(1/R): reflectance exported as "Abs"; chosen by hand only
 
 
 def data_mode(spectrum, with_source=False):
@@ -1087,6 +1088,8 @@ def _data_y_label():
                 return "Absorbance"
             if mode == "KM":
                 return Y_MODE_LABELS["KM"]
+            if mode == "LR":
+                return "log(1/<i>R</i>)"
             return active[i].spectrum.metadata.get("y_unit") or "Intensity (a.u.)"
     return "Intensity (a.u.)"
 
@@ -1483,14 +1486,17 @@ if active:
                         _widget_default(f"ymode_{i}", "auto")
                         _read_mode, _read_percent, _read_source = data_mode(item.spectrum, with_source=True)
                         _read_text = f"{'%' if _read_percent else ''}{_read_mode}"
-                        st.selectbox(ui("値の種類", "Kind of values"), ["auto", "T%", "T", "A", "R%", "R", "KM"], key=f"ymode_{i}",
+                        st.selectbox(ui("値の種類", "Kind of values"), ["auto", "T%", "T", "A", "R%", "R", "KM", "LR"], key=f"ymode_{i}",
                                      format_func=lambda v, t=_read_text, src=_read_source: (
                                          ui(f"自動（{t}・{'見出し' if src == 'header' else '推定' if src in ('guessed', 'header_letter') else '入力設定'}）",
                                             f"Automatic ({t}, {'header' if src == 'header' else 'guessed' if src in ('guessed', 'header_letter') else 'input setting'})")
                                          if v == "auto" else {"T%": "%T", "T": ui("T（0〜1）", "T (0–1)"), "A": ui("吸光度", "Absorbance"),
-                                                              "R%": "%R", "R": ui("R（0〜1）", "R (0–1)"), "KM": "F(R)"}[v]),
+                                                              "R%": "%R", "R": ui("R（0〜1）", "R (0–1)"), "KM": "F(R)",
+                                                              "LR": ui("log(1/R)（反射を吸光度で表示）", "log(1/R) (reflectance shown as Abs)")}[v]),
                                      help=ui("このスペクトルだけ値の種類を指定します。見出しのないファイルで T と R が混ざるときや、推定が違うときに使います。",
-                                             "Sets the kind of values for this spectrum only: for files without headers mixing T and R, or when the guess is wrong."))
+                                             "Sets the kind of values for this spectrum only: for files without headers mixing T and R, or when the guess is wrong.")
+                                          + ui("　log(1/R)：積分球の拡散反射を「Abs」で書き出したデータ。R = 10^(−値) で反射率・F(R) に換算します（透過の吸光度には使わないでください）。",
+                                               " log(1/R): diffuse reflectance exported as 'Abs' from an integrating sphere; converted to R = 10^(−value) and F(R) (not for transmission absorbance)."))
                         if stack:
                             eoff_key = f"extra_offset_{i}"
                             if eoff_key not in st.session_state:
@@ -1534,15 +1540,17 @@ if active:
         if target == "as_measured":
             return True
         if target == "tauc":
-            return mode in ("T", "A", "R", "KM")
+            return mode in ("T", "A", "R", "KM", "LR")
         if target in ("T", "A"):
             return mode in ("T", "A")
-        return mode in ("R", "KM")
+        return mode in ("R", "KM", "LR")
 
     CONVERSION_TEXT = {
         ("T", "A"): ("T ≤ 0 の点は吸光度がありません", "points with T ≤ 0 have no absorbance"),
         ("R", "KM"): ("R ≤ 0 または R > 100 % の点は F(R) がありません", "points with R ≤ 0 or R > 100 % have no F(R)"),
         ("KM", "R"): ("F(R) < 0 の点は反射率がありません", "points with F(R) < 0 have no reflectance"),
+        ("LR", "R"): ("値のない点", "points without a value"),
+        ("LR", "KM"): ("log(1/R) < 0（R > 100 %）の点は F(R) がありません", "points with log(1/R) < 0 (R > 100 %) have no F(R)"),
     }
 
     def prepare_curves():
@@ -1654,6 +1662,9 @@ if active:
                        "guessed": ("値から推定", "guessed from the values"), "input_default": ("入力設定", "input setting"),
                        "manual": ("手動", "set by hand")}.get(source, (source, source))
         log.append((f"値の種類: {'%' if percent else ''}{mode}（{source_text[0]}）", f"kind of values: {'%' if percent else ''}{mode} ({source_text[1]})"))
+        if mode == "LR":
+            log.append(("log(1/R) として扱い、R = 10^(−値) で反射率に戻す（透過の吸光度ではない）",
+                        "read as log10(1/R): R = 10^(−value) (not a transmission absorbance)"))
         if smooth_on:
             log.append((f"Savitzky–Golay 平滑化（窓 {int(smooth_window)} 点、{int(smooth_order)} 次）を測定値に適用",
                         f"Savitzky–Golay smoothing (window {int(smooth_window)}, order {int(smooth_order)}) on the stored values"))
@@ -1717,7 +1728,7 @@ if active:
                                                max_absorbance=curve["max_absorbance"], clipped_in_range=int((curve["clipped"] & in_fit).sum()),
                                                missing_in_range=int((curve["invalid"] & in_fit).sum()), transition=tauc_transition,
                                                baseline=curve["bl"], baseline_chosen=bool(st.session_state.get("tauc_baseline_set")))
-            if show_indices and curve["mode"] in ("T", "A", "R", "KM"):
+            if show_indices and curve["mode"] in ("T", "A", "R", "KM", "LR"):
                 group.checks += QC.index_checks(optical_indices(spectrum.x, spectrum.y, curve["mode"], curve["percent"], index_extra_bands))
             group.log = processing_log(curve, spectrum)
             groups.append(group)
@@ -1755,7 +1766,7 @@ if active:
                 continue
             spectrum = active[i].spectrum
             mode, percent = spectrum_mode(i, spectrum)
-            if mode in ("T", "A", "R", "KM"):
+            if mode in ("T", "A", "R", "KM", "LR"):
                 out.append({"spectrum": plain(labels[i]),
                             "method": "∫w(λ)y(λ)dλ / ∫w(λ)dλ on a 1 nm grid (linear interpolation), values before normalisation and offsets",
                             **optical_indices(spectrum.x, spectrum.y, mode, percent, index_extra_bands)})
@@ -2158,7 +2169,7 @@ if active:
                 continue
             spectrum = active[i].spectrum
             mode, percent = spectrum_mode(i, spectrum)
-            if mode not in ("T", "A", "R", "KM"):
+            if mode not in ("T", "A", "R", "KM", "LR"):
                 continue
             result = optical_indices(spectrum.x, spectrum.y, mode, percent, index_extra_bands)
             quantity = result["quantity"]
@@ -2206,6 +2217,11 @@ if active:
             st.warning(ui("縦軸の量に換算できないスペクトルは描いていません（透過率のデータは反射率に、反射率のデータは透過率にはできません）: ",
                           "Spectra that cannot be converted to the chosen quantity are not drawn (transmittance data cannot become reflectance, nor the reverse): ")
                        + ", ".join(f"{name} ({mode})" for name, mode in skipped))
+            if y_mode in ("R", "KM") and any(mode == "A" for _name, mode in skipped):
+                st.caption(ui("拡散反射（積分球）を吸光度「Abs」= log(1/R) で書き出したデータなら、右のスペクトル設定で「値の種類」を "
+                              "log(1/R) にすると、R = 10^(−値) で反射率として描けます。透過測定の吸光度には使わないでください。",
+                              "If these are diffuse-reflectance data exported as 'Abs' = log(1/R), set their kind of values to log(1/R) in the "
+                              "spectrum settings: they are then drawn as R = 10^(−value). Do not use it for transmission absorbance."))
         interactive_tab, export_tab = st.tabs([T["interactive_preview"], T["export_preview"]])
         _sl = bool(show_legend)
         fig = build_figure(show_legend=_sl)          # first: the preview takes the fitted legend size and margin from it

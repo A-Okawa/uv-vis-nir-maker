@@ -69,10 +69,14 @@ class ProjectTests(unittest.TestCase):
                {"qc_fit_min_points": 2}, {"tauc_baseline_range": (2.0, 2.0)}, {"tauc_range_set": "yes"}, {"palette_group_hues": []}, {"palette_group_size": 13}, {"legend_ncol": 0}, {"margin_left": 0.9, "margin_right": 0.5},
                {"avg_weight": "cie"}, {"avg_low": 50.0}, {"avg_on": 1},
                {"panel_columns": 5}, {"panel_columns": 2.0}, {"col_0": 0}, {"col_0": 5}, {"col_0": "2"},
-               {"palette_col_1": "rainbow"}, {"panel_title_1": "x" * 501}, {"palette_per_column": "yes"}]
+               {"palette_col_1": "rainbow"}, {"panel_title_1": "x" * 501}, {"palette_per_column": "yes"},
+               {"input_y_mode": "LR"}, {"ymode_0": "LR%"}]
         for settings in bad:
             with self.subTest(settings=settings), self.assertRaises(ProjectError):
                 clean_settings({**SETTINGS, **settings})
+
+    def test_log_inverse_reflectance_is_a_choice_per_spectrum_only(self):
+        self.assertEqual(clean_settings({**SETTINGS, "ymode_3": "LR"})["ymode_3"], "LR")
 
     def test_damaged_projects(self):
         raw = encode_project({"a.csv": b"nm,%T\n400,50\n500,60\n"}, SETTINGS)

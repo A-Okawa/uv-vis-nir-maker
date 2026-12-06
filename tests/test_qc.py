@@ -253,6 +253,15 @@ class InputCheckTests(unittest.TestCase):
         self.assertIn("430 nm (1)", got["physical_range"].location)
         self.assertIn(250.0, spectrum.y.tolist(), "the outlier is reported, not removed")
 
+    def test_log_inverse_reflectance_set_by_hand(self):
+        # Synthetic "Abs" export of a reflectance measurement; one value below 0 means R > 100 %.
+        rows = "\n".join(f"{x},{0.3 - x / 5000:.4f}" for x in range(300, 1601, 10))
+        got = self.checks(self.read_one("Wavelength (nm),Abs\n" + rows), mode="LR", percent=False, source="manual")
+        self.assertEqual(got["value_kind"].status, Q.PASS)
+        self.assertEqual(got["value_kind"].value, "LR")
+        self.assertEqual(got["physical_range"].status, Q.CAUTION)
+        self.assertEqual(got["physical_range"].criterion[1], "0 or more (R ≤ 100 %)")
+
     def test_few_points_and_uneven_spacing_with_smoothing(self):
         spectrum = self.read_one("Wavelength (nm),Abs\n400,0.1\n401,0.2\n405,0.3\n420,0.4\n500,0.5\n")
         self.assertEqual(self.checks(spectrum)["points"].status, Q.CAUTION)

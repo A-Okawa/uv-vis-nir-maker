@@ -276,6 +276,26 @@ class IndexTests(unittest.TestCase):
         self.assertFalse(any(key.startswith("R_400") for key in off["indices"][0]))
 
 
+class LogInverseReflectanceTests(unittest.TestCase):
+    def test_absorbance_export_of_reflectance_drawn_as_reflectance(self):
+        files = harness.data_files("jasco_abs.csv")
+        blocked = harness.run_app(files, {"y_mode": "R"})
+        r = harness.report(blocked)
+        self.assertEqual(r["curves"], [], "absorbance is not turned into reflectance unless chosen")
+        self.assertTrue(any("log(1/R)" in c.value for c in blocked.caption), "the hint names the option")
+        at = harness.run_app(files, {"y_mode": "R", "ymode_0": "LR", "show_indices": True})
+        r = harness.report(at)
+        spectrum = uvvis_io.read_spectra((DATA / "jasco_abs.csv").read_bytes(), "jasco_abs.csv")[0]
+        expected = 100 * np.power(10.0, -np.asarray(spectrum.y, dtype=float))
+        (line,) = r["mpl_lines"]
+        xs = np.asarray(line[3])
+        np.testing.assert_allclose(np.asarray(line[4]), np.interp(xs, spectrum.x[np.argsort(spectrum.x)], expected[np.argsort(spectrum.x)]), rtol=1e-9)
+        self.assertEqual(r["indices"][0]["量"], "R")
+        log = list(r["qc_log"].values())[0]
+        self.assertTrue(any("log10(1/R)" in entry for entry in log))
+        self.assertEqual(r["session"]["settings"]["ymode_0"], "LR")
+
+
 class ProjectTests(unittest.TestCase):
     def test_save_and_reopen_keeps_everything(self):
         extra = {"y_mode": "A", "stack": True, "ord_0": 2, "ord_1": 1, "vis_2": False, "extra_offset_1": 0.3,

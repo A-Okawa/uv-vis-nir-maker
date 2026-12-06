@@ -147,7 +147,7 @@ def _fmt(value: float, digits: int = 3) -> str:
 
 # ------------------------------------------------------------------------------------------ input data
 MODE_TEXT = {"T": ("透過率", "transmittance"), "A": ("吸光度", "absorbance"), "R": ("反射率", "reflectance"),
-             "KM": ("F(R)", "F(R)"), "unknown": ("不明", "unknown")}
+             "KM": ("F(R)", "F(R)"), "LR": ("log(1/R)（反射率）", "log(1/R) (reflectance)"), "unknown": ("不明", "unknown")}
 
 
 def input_checks(meta: dict, x_nm: np.ndarray, y: np.ndarray, mode: str, percent: bool, source: str,
@@ -241,16 +241,16 @@ def input_checks(meta: dict, x_nm: np.ndarray, y: np.ndarray, mode: str, percent
         criterion = (f"0〜{top:g}{' %' if percent else ''}", f"0–{top:g}{' %' if percent else ''}")
         reason = (("範囲外の値があります（ノイズ・ベースライン補正・参照試料による）。そのまま描いています",
                    "values outside the physical range (noise, baseline or reference); drawn as they are") if bad.any() else ("", ""))
-    elif mode in ("A", "KM"):
+    elif mode in ("A", "KM", "LR"):
         bad = finite & (y < 0)
-        criterion = ("0 以上", "0 or more")
+        criterion = ("0 以上", "0 or more") if mode != "LR" else ("0 以上（R ≤ 100 %）", "0 or more (R ≤ 100 %)")
         reason = (("負の値があります（ベースラインより下）。そのまま描いています", "negative values (below the baseline); drawn as they are")
                   if bad.any() else ("", ""))
     else:
         bad = np.zeros_like(finite)
         criterion = ("", "")
         reason = ("値の種類が不明なので評価できません", "the kind of values is unknown")
-    if mode in ("T", "R", "A", "KM"):
+    if mode in ("T", "R", "A", "KM", "LR"):
         checks.append(Check("physical_range", ("値の物理的な範囲", "Physical range of values"), CAUTION if bad.any() else PASS,
                             f"{int(bad.sum())}", criterion, reason, location=ranges_text(x_nm, bad)))
     else:

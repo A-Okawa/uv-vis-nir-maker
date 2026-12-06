@@ -189,5 +189,29 @@ class WeightingTests(unittest.TestCase):
         self.assertIn("R_400–700", checks["index_avg"].item[1])
 
 
+    def test_log_inverse_reflectance(self):
+        # Synthetic: R = 50 %, 10 %, 100 %, 200 % written as log10(1/R).
+        lr = np.array([math.log10(2), 1.0, 0.0, -math.log10(2)])
+        np.testing.assert_allclose(P.convert_y(lr, "LR", False, "R", True), [50.0, 10.0, 100.0, 200.0])
+        km = P.convert_y(lr, "LR", False, "KM")
+        np.testing.assert_allclose(km[:3], [0.25, 0.81 / 0.2, 0.0])
+        self.assertTrue(math.isnan(km[3]), "R > 100 % has no F(R)")
+        self.assertEqual(P.invalid_for_conversion(lr, "LR", False, "KM").tolist(), [False, False, False, True])
+        self.assertEqual(P.invalid_for_conversion(lr, "LR", False, "R").tolist(), [False] * 4)
+        with self.assertRaises(ValueError):
+            P.convert_y(lr, "LR", False, "A")
+        with self.assertRaises(ValueError):
+            P.convert_y(lr, "A", False, "LR")
+        x = np.arange(300.0, 801.0, 1.0)
+        r = 20.0 + 0.1 * (x - 300.0)
+        same = P.optical_indices(x, -np.log10(r / 100), "LR", False, {"avg": ("none", 400.0, 700.0)})
+        ref = P.optical_indices(x, r, "R", True, {"avg": ("none", 400.0, 700.0)})
+        self.assertEqual(same["quantity"], "R")
+        self.assertAlmostEqual(same["values"]["avg"], ref["values"]["avg"], places=12)
+        e1, v1 = P.tauc_transform(x, -np.log10(r / 100), "LR", False)
+        e2, v2 = P.tauc_transform(x, r, "R", True)
+        np.testing.assert_allclose(v1, v2, rtol=1e-12)
+
+
 if __name__ == "__main__":
     unittest.main()
