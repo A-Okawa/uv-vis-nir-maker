@@ -53,6 +53,7 @@ if active:
         "fits": [(plain(labels[c["index"]]), c["fit_attempt"], c["dependence"], c["bl"]) for c in curves],
         "plotted_csv": plotted_csv().decode("utf-8-sig"),
         "analysis": analysis_document(),
+        "mpl_frame": fig.axes[0].spines["top"].get_visible() and fig.axes[0].spines["right"].get_visible(),
         "mpl_panels": [{"lines": [(l.get_label(), l.get_color(), np.asarray(l.get_ydata()).tolist()) for l in ax.get_lines()
                                   if l.get_label() and not l.get_label().startswith("_")],
                         "title": ax.get_title(), "ylim": list(ax.get_ylim()), "xlim": list(ax.get_xlim()),

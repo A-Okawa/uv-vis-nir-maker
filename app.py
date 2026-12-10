@@ -45,7 +45,7 @@ from plot_extras import (
     add_mpl_zoom_inset, add_plotly_zoom_inset, top_labels_height,
 )
 
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 LAST_UPDATED = "2026-12-07"
 LOCAL_MODE = os.environ.get("UVVIS_MAKER_LOCAL") == "1"
 # Named colours in the graph app's format; copy that app's colors.csv here to share its names.
@@ -61,11 +61,12 @@ BAND_PRESET = "300-380 UV\n380-780 Vis\n780-2500 NIR"
 # Default palette of each column of panels, left to right (as in XRD Maker): blue, vermilion, green, grey shades.
 COLUMN_PALETTES = ("blues", "oranges", "greens", "greys")
 # The graph app's look (the "figapp" preset) is also how a new project starts, as in Raman Maker:
-# Arial 7 pt labels, 6.5 pt ticks and legend, 0.5 pt axes, 0.9 pt lines, 2.5 pt outward ticks, no top/right frame.
+# Arial 7 pt labels, 6.5 pt ticks and legend, 0.5 pt axes, 0.9 pt lines, 2.5 pt outward ticks; in this app the
+# top and right frame is drawn by default (it can be turned off under the figure settings).
 FIGAPP_STYLE = dict(font_family="Arial", font_size=7.0, tick_font_size=6.5, legend_font_size=6.5,
                     label_fontsize=7, annotation_font_size=6, marks_fontsize=6,
                     line_width=0.9, reference_line_width=0.6, axes_line_width=0.5, tick_length=2.5, tick_direction="out",
-                    axes_box=False, margin_left=.15, margin_right=.965, margin_bottom=.14, margin_top=.97)
+                    axes_box=True, margin_left=.15, margin_right=.965, margin_bottom=.14, margin_top=.97)
 
 # ===== 翻訳辞書 / Translation dictionary =====
 TRANSLATIONS = {

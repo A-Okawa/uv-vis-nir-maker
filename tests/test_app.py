@@ -40,7 +40,8 @@ class DefaultRunTests(unittest.TestCase):
         self.assertGreater(len(r["mpl_yticks"]), 2, "y ticks are shown")
         settings = r["session"]["settings"]
         self.assertEqual(settings["figure_preset"], "figapp")
-        self.assertEqual((settings["font_size"], settings["tick_font_size"], settings["line_width"], settings["axes_box"]), (7.0, 6.5, 0.9, False))
+        self.assertEqual((settings["font_size"], settings["tick_font_size"], settings["line_width"], settings["axes_box"]), (7.0, 6.5, 0.9, True))
+        self.assertTrue(r["preview_layout"]["xaxis"]["mirror"], "top and right frame on by default")
         self.assertAlmostEqual(settings["fig_width"] * 25.4, 88.0, places=6)
         self.assertEqual(r["png_header"][:4], b"\x89PNG")
         self.assertEqual(r["tiff_header"], b"II*\x00")
@@ -274,6 +275,16 @@ class IndexTests(unittest.TestCase):
 
         off = harness.report(harness.run_app(harness.data_files("cary_pairs.csv"), {"show_indices": True, "avg_on": False}))
         self.assertFalse(any(key.startswith("R_400") for key in off["indices"][0]))
+
+
+class FrameTests(unittest.TestCase):
+    def test_frame_is_on_by_default_and_can_be_turned_off(self):
+        r = harness.report(harness.run_app(harness.data_files("jasco_v770_pct_T.txt"), {}))
+        self.assertTrue(r["mpl_frame"], "top and right spines drawn")
+        off = harness.report(harness.run_app(harness.data_files("jasco_v770_pct_T.txt"), {"axes_box": False}))
+        self.assertFalse(off["mpl_frame"])
+        self.assertFalse(off["preview_layout"]["xaxis"]["mirror"])
+        self.assertEqual(off["session"]["settings"]["axes_box"], False, "a project saved without the frame keeps it off")
 
 
 class RasterExportTests(unittest.TestCase):
