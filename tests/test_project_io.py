@@ -63,7 +63,7 @@ class ProjectTests(unittest.TestCase):
     def test_invalid_settings_are_rejected_before_anything_changes(self):
         bad = [{"y_mode": "reflectivity"}, {"xrange": (900.0, 300.0)}, {"xrange": (0.0, 300.0)}, {"tauc_range": (3.0, 2.0)},
                {"sp_color_0": "blue"}, {"ls_0": "wavy"}, {"ord_0": 0}, {"scale_0": 0.0}, {"legend_loc": "nowhere"},
-               {"marks_text": "x" * 20001}, {"input_y_mode": "%A"}, {"dpi_export": 450}, {"palette": "rainbow"},
+               {"marks_text": "x" * 20001}, {"input_y_mode": "%A"}, {"dpi_export": 450}, {"dpi_export": 2400}, {"palette": "rainbow"},
                {"label_side": "上"}, {"lang_radio": "Deutsch"}, {"yrange": (1.0, 1.0)}, {"peak_kind": "both"},
                {"smooth_window": 5.5}, {"palette_group_hues": ["paper"]}, {"ymode_0": "X"}, {"tauc_eg_method": "midpoint"}, {"qc_abs_max": 0.0},
                {"qc_fit_min_points": 2}, {"tauc_baseline_range": (2.0, 2.0)}, {"tauc_range_set": "yes"}, {"palette_group_hues": []}, {"palette_group_size": 13}, {"legend_ncol": 0}, {"margin_left": 0.9, "margin_right": 0.5},

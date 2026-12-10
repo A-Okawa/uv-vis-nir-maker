@@ -42,7 +42,7 @@ if active:
         "preview_xrange": list(pfig.layout.xaxis.range), "preview_xlabel": pfig.layout.xaxis.title.text,
         "preview_ylabel": pfig.layout.yaxis.title.text,
         "session": _json.loads(build_session_json()),
-        "png_header": png_bytes[:8], "png": png_export_bytes or png_bytes, "tiff_header": (tiff_bytes or b"")[:4], "svg": svg_bytes.decode("utf-8", "replace")[:200000],
+        "png_header": png_bytes[:8], "png": png_export_bytes or png_bytes, "tiff_header": (tiff_bytes or b"")[:4], "tiff": tiff_bytes, "svg": svg_bytes.decode("utf-8", "replace")[:200000],
         "indices": indices_table() if show_indices else None,
         "legend_layout": dict(legend_layout),
         "qc_overall": qc_overall,

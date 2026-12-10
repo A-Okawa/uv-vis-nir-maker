@@ -181,7 +181,7 @@ def clean_settings(settings: dict) -> dict:
             if valid:
                 value = list(value)
         elif key == "dpi_export":
-            valid = type(value) is int and value in (300, 600)
+            valid = type(value) is int and value in (300, 600, 1200)
         elif re.fullmatch(r"col_\d+", key):
             valid = type(value) is int and 1 <= value <= MAX_PANEL_COLUMNS
         elif re.fullmatch(r"ord_\d+", key):

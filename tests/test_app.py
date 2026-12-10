@@ -276,6 +276,18 @@ class IndexTests(unittest.TestCase):
         self.assertFalse(any(key.startswith("R_400") for key in off["indices"][0]))
 
 
+class RasterExportTests(unittest.TestCase):
+    def test_1200_dpi_tiff_is_rgb_at_full_size(self):
+        from io import BytesIO
+        from PIL import Image
+        r = harness.report(harness.run_app(harness.data_files("jasco_v770_pct_T.txt"), {"dpi_export": 1200}))
+        with Image.open(BytesIO(r["tiff"])) as tiff, Image.open(BytesIO(r["png"])) as png:
+            self.assertEqual(tiff.mode, "RGB")
+            self.assertEqual(tiff.info["dpi"], (1200.0, 1200.0))
+            self.assertAlmostEqual(tiff.size[0], r["session"]["settings"]["fig_width"] * 1200, delta=1)
+            self.assertEqual(tiff.tobytes(), png.convert("RGB").tobytes(), "the TIFF has the PNG's pixels")
+
+
 class LogInverseReflectanceTests(unittest.TestCase):
     def test_absorbance_export_of_reflectance_drawn_as_reflectance(self):
         files = harness.data_files("jasco_abs.csv")

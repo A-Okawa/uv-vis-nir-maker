@@ -45,7 +45,7 @@ from plot_extras import (
     add_mpl_zoom_inset, add_plotly_zoom_inset, top_labels_height,
 )
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 LAST_UPDATED = "2026-12-07"
 LOCAL_MODE = os.environ.get("UVVIS_MAKER_LOCAL") == "1"
 # Named colours in the graph app's format; copy that app's colors.csv here to share its names.
@@ -1285,7 +1285,11 @@ for _axis, _label in (("width", ui("図の幅", "Figure width")), ("height", ui(
         max_value=508.0 if size_unit == "mm" else 20.0, step=1.0 if size_unit == "mm" else 0.1,
         format="%.2f", key=f"_figure_{_axis}", on_change=_update_figure_dimension, args=(_axis,))
 fig_width, fig_height = st.session_state["fig_width"], st.session_state["fig_height"]
-dpi_export = st.sidebar.selectbox(ui("出力 DPI", "Output DPI"), [300, 600], index=0, key="dpi_export")
+dpi_export = st.sidebar.selectbox(ui("出力 DPI", "Output DPI"), [300, 600, 1200], index=0, key="dpi_export",
+                                  help=ui("PNG / TIFF の解像度。線グラフは 600〜1200 DPI が目安です（雑誌の line art の基準）。"
+                                          "PowerPoint・Word に大きく貼るなら、拡大しても劣化しない SVG / PDF も使えます。",
+                                          "Resolution of PNG / TIFF. Line graphs: 600–1200 DPI (journals' line-art rule). "
+                                          "For large slides or documents, SVG / PDF do not blur when enlarged."))
 st.session_state["font_size"] = float(st.session_state.get("font_size") or 7.0)
 for _key in ("tick_font_size", "legend_font_size"):
     st.session_state[_key] = float(st.session_state.get(_key) or st.session_state["font_size"])

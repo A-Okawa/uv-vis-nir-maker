@@ -150,20 +150,34 @@ class FigureStyleTests(unittest.TestCase):
                 svg = export_figure(fig, "svg", settings={"font_family": family})
                 self.assertTrue(ET.fromstring(svg).findall(".//{http://www.w3.org/2000/svg}text"))
 
-    def test_tiff_deflate_is_lossless_with_raw_fallback(self):
+    def test_opaque_tiff_is_rgb_lzw_with_the_png_pixels(self):
         fig = self.figure()
         if not features.check("libtiff"):
             self.skipTest("This Pillow build does not include libtiff.")
         export_figure(fig, "png", dpi=150)        # matplotlib 3.8 lays text out slightly differently on a figure's very first draw
+        png = export_figure(fig, "png", dpi=150)
         compressed = export_figure(fig, "tiff", dpi=150)
         with patch("PIL.features.check", return_value=False):
             raw = export_figure(fig, "tiff", dpi=150)
         self.assertLess(len(compressed), len(raw))
-        with Image.open(io.BytesIO(compressed)) as small, Image.open(io.BytesIO(raw)) as large:
-            self.assertEqual(small.tag_v2[259], 8)  # Adobe Deflate
+        with Image.open(io.BytesIO(compressed)) as small, Image.open(io.BytesIO(raw)) as large, Image.open(io.BytesIO(png)) as reference:
+            self.assertEqual(small.mode, "RGB")
+            self.assertEqual(small.tag_v2[259], 5)  # LZW
             self.assertEqual(large.tag_v2[259], 1)  # Uncompressed fallback
-            self.assertEqual(small.size, large.size)
+            self.assertEqual(small.info["dpi"], (150.0, 150.0))
+            self.assertEqual(reference.getchannel("A").getextrema(), (255, 255), "an opaque figure: dropping alpha changes nothing")
+            self.assertEqual(small.tobytes(), reference.convert("RGB").tobytes())
             self.assertEqual(small.tobytes(), large.tobytes())
+
+    def test_transparent_tiff_keeps_alpha(self):
+        fig = self.figure()
+        if not features.check("libtiff"):
+            self.skipTest("This Pillow build does not include libtiff.")
+        data = export_figure(fig, "tiff", dpi=150, settings={"transparent_background": True})
+        with Image.open(io.BytesIO(data)) as image:
+            self.assertEqual(image.mode, "RGBA")
+            self.assertEqual(image.tag_v2[259], 8)  # Adobe Deflate
+            self.assertEqual(image.getpixel((0, 0))[3], 0)
 
 
 if __name__ == "__main__":

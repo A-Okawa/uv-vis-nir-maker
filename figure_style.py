@@ -335,7 +335,10 @@ def apply_mpl_style(fig, settings: Mapping | None = None):
 def export_figure(fig, format: str, dpi: float = 300, settings: Mapping | None = None, *, style: Mapping | None = None) -> bytes:
     """Export PNG/TIFF/PDF/SVG without cropping or resizing the physical canvas.
 
-    Raster dimensions are quantized to integer pixels by the backend. Editable
+    Raster dimensions are quantized to integer pixels by the backend. An opaque
+    TIFF is written as RGB (no alpha) with LZW compression, which every program
+    reads; its pixels are those of the PNG. A transparent TIFF keeps its alpha
+    channel (RGBA, Deflate). Editable
     SVG text references the resolved font; it does not embed font files. PDF
     uses TrueType embedding. This function does not close the caller's figure.
     ``style`` is an alias for ``settings`` for callers that name the style.
@@ -358,12 +361,18 @@ def export_figure(fig, format: str, dpi: float = 300, settings: Mapping | None =
     rc = {**font_rcparams(style_values), "savefig.bbox": None, "savefig.pad_inches": 0.0}
     result = io.BytesIO()
     save_options = {}
+    opaque_tiff = format == "tiff" and not style_values["transparent_background"]
     if format == "tiff":
         from PIL import features
         # Standard Pillow wheels include libtiff. Keep custom minimal Pillow
         # builds usable too: their uncompressed TIFF remains pixel-identical.
         if features.check("libtiff"):
             save_options["pil_kwargs"] = {"compression": "tiff_adobe_deflate"}
+    if opaque_tiff:
+        # Drawn as an opaque PNG, then stored as RGB: on a filled background every alpha is 255, so dropping the
+        # alpha channel changes no pixel. RGBA TIFFs (an "extra sample") are shown badly by some programs.
+        compression = "tiff_lzw" if save_options else None
+        format, save_options = "png", {}
     with mpl.rc_context(rc):
         # Inside the font settings, so text made while styling or drawing uses them too.
         apply_mpl_style(fig, style_values)
@@ -375,4 +384,12 @@ def export_figure(fig, format: str, dpi: float = 300, settings: Mapping | None =
         )
     if format == "svg" and style_values["svg_text_editable"]:
         return svg_font_names(result.getvalue(), style_values["font_family"])
+    if opaque_tiff:
+        from PIL import Image
+        with Image.open(io.BytesIO(result.getvalue())) as image:
+            rgb = image.convert("RGB")
+        tiff = io.BytesIO()
+        options = {"compression": compression} if compression else {}
+        rgb.save(tiff, format="TIFF", dpi=(dpi, dpi), **options)
+        return tiff.getvalue()
     return result.getvalue()
